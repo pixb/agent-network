@@ -80,7 +80,7 @@ psql_admin -d postgres -c "CREATE ROLE anet_ladder LOGIN PASSWORD '$LADDER_PW'" 
   -c "CREATE ROLE anet_tester LOGIN PASSWORD '$TEST_PW'"
 for db in commhub commhub_noflag; do psql_admin -d postgres -c "CREATE DATABASE $db OWNER anet_ladder"; done
 # Adding a PG test = add ONE `run_pg_tests_rc <db> <file>` line below; its database is derived from those lines here (no shared list to edit).
-PG_TEST_DBS="$(grep -oE '^run_pg_tests_rc [a-z0-9_]+' "${BASH_SOURCE[0]}" | awk '{print $2}' | sort -u)"
+PG_TEST_DBS="$(grep -oE '^run_pg_(tests|script)_rc [a-z0-9_]+' "${BASH_SOURCE[0]}" | awk '{print $2}' | sort -u)"
 [ -n "$PG_TEST_DBS" ] || { echo "FAIL harness: no run_pg_tests_rc databases found in ${BASH_SOURCE[0]}"; exit 1; }
 for db in $PG_TEST_DBS; do psql_admin -d postgres -c "CREATE DATABASE $db OWNER anet_tester"; done
 LADDER_URL_BASE="postgres://anet_ladder:$LADDER_PW@127.0.0.1:$PG_PORT"
@@ -187,6 +187,8 @@ run_pg_tests_rc anet_node_adoption_test src/node-daemon-bindings.test.ts
 run_pg_tests_rc anet_side_thread_test src/side-thread-command-transport.test.ts
 run_pg_tests_rc anet_evidence_test src/task-consumption.test.ts
 run_pg_tests_rc anet_acl_dm_test src/agent-acl-slice3-http.test.ts
+# #6111: get_inbox 队头阻塞修复（types[] 过滤、message_id 精确直取、keyset cursor 分页、跨节点/跨租户隔离、human_first 回归）—— 在真 PostgreSQL 上。
+run_pg_tests_rc anet_get_inbox_paging_test src/get-inbox-pagination-http.test.ts
 # #563: a granted member sees the whole timeline of a node they can see (addAgentTimelineScope — NOT IN subqueries
 # and reused ?N placeholders) — on real PostgreSQL rows.
 run_pg_tests_rc anet_acl_timeline_test src/agent-acl-http.test.ts
@@ -287,6 +289,33 @@ run_pg_tests_rc anet_group_msgs_test src/group-messages-http.test.ts
 run_pg_tests_rc anet_group_member_ev_test src/group-membership-events-http.test.ts
 # 任务到期提醒 + 到期筛选(#491/#492/#494):requirement_due_reminders 复合主键 + ON CONFLICT DO NOTHING 的 changes 去重、due_on 范围扫描、length(due_on) 分支的 overdue / due_within_days 条件 —— 在真 PostgreSQL 上。
 run_pg_tests_rc anet_due_reminders_test src/requirement-due-reminders-http.test.ts
+# #5924 PR A: 保险库密钥分组(network_secrets.group_name、PATCH /api/secrets/:key/group、typed NULL 绑定、真 MCP upsert 反查)—— 在真 PostgreSQL 上。
+run_pg_tests_rc anet_secret_group_test src/secret-group-http.test.ts
+# #5924 PR B: 批量密钥授权(POST /api/secrets/grants/batch、200 格 /health p99、409 并发锁、PG 23505 重试、真实 SSE 通知、跨网隔离)—— 在真 PostgreSQL 上。
+run_pg_tests_rc anet_secret_batch_test src/secret-grants-batch-http.test.ts
+# #5936 / #5952: Hub PG 方言清理（alias-baseline julianday/MAX、delivered-stale datetime、offline-delivery waited_minutes/datetime、schedule_stuck & node_failure_alert json_extract、list_tasks created_since/since_last julianday）—— 在真 PostgreSQL 上（含非 UTC 会话时区与夏令时边界）。
+run_pg_tests_rc anet_alias_baseline_test src/alias-baseline-2571.test.ts
+run_pg_tests_rc anet_lifecycle_busy_test src/task-lifecycle-watcher-busy.test.ts
+run_pg_tests_rc anet_offline_delivery_test src/task-offline-delivery-2668.test.ts
+run_pg_tests_rc anet_stuck_cap_test src/scheduled-stuck-notice-cap.test.ts
+run_pg_tests_rc anet_node_failure_alert_test src/node-failure-alert.test.ts
+run_pg_tests_rc anet_list_tasks_since_test src/list-tasks-since.test.ts
+run_pg_tests_rc anet_list_tasks_since_last_test src/list-tasks-since-last.test.ts
+
+# #5431 PR-1: daemon_provider_snapshots (GET/POST /api/nodes/:id/provider-selection) 与
+# session_source_transports (POST /api/node-session-control/source/pull) 的 PG rowid 排序回归。
+run_pg_script_rc() {
+  local db=$1 script=$2 out rc=0
+  out="$(cd /work/server && env -u DATABASE_URL -u COMMHUB_DB \
+    NODE_ENV=test \
+    COMMHUB_TEST_PG_URL="postgres://anet_tester:$TEST_PW@127.0.0.1:$PG_PORT/$db" \
+    COMMHUB_PG_EXPERIMENTAL=1 \
+    bun "$script" 2>&1)" || rc=$?
+  printf '%s\n' "$out" | grep -E '^(PASS|FAIL|INFO|ROWID_TABLES_FAILED=)|^error:' || true
+  echo "[features] $script rc=$rc"
+  [ "$rc" -eq 0 ] || features_rc=1
+}
+run_pg_script_rc anet_rowid_tables_test "$SUITE_DIR/rowid-tables.ts"
 
 # RFC-039 S5: `commhub-server migrate-to-pg` end to end (seed on SQLite,
 # refusals, dry run, tamper → rollback, real copy, Hub on the copy to L5).
@@ -299,8 +328,23 @@ echo "--- hub.log (tail) ---"
 tail -n 25 "$WORK/hub.log" || true
 echo "----------------------"
 
+# #5936 / #5952: guard against any SQLite-only dialect function errors in real PG or Hub logs.
+dialect_err_rc=0
+if grep -iE 'function (julianday|datetime|json_extract)\(' "$PGSOCK/pg.log" "$WORK/hub.log" >/tmp/test2123-dialect-errors.txt 2>/dev/null; then
+  echo "FAIL dialect: SQLite-only dialect errors found in PG/Hub logs:"
+  head -n 20 /tmp/test2123-dialect-errors.txt
+  dialect_err_rc=1
+else
+  echo "PASS dialect: zero julianday/datetime/json_extract errors in PG/Hub logs"
+fi
+
 echo "PG_LADDER level=$LEVEL floor=$FLOOR COMMHUB_PG_EXPERIMENTAL=$PG_EXPERIMENTAL first_fail=${FIRST_FAIL:-none}"
 echo "NOTE: rungs L2+ were reached with COMMHUB_PG_EXPERIMENTAL=$PG_EXPERIMENTAL (experimental PG features on)."
+
+if [ "$dialect_err_rc" -ne 0 ]; then
+  echo "RESULT: FAIL — SQLite-only dialect function errors appeared in PostgreSQL/Hub logs."
+  exit 1
+fi
 
 if [ "$gate_rc" -ne 0 ]; then
   echo "RESULT: FAIL — PostgreSQL feature gate is not closed by default."

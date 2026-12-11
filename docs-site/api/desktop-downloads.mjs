@@ -12,11 +12,13 @@ import {
 
 const MIRROR_ROOT = 'https://modelscope.cn/datasets/SmartFlowAI/agent-network-releases/resolve/master/desktop';
 
-export const PLATFORM_ORDER = ['macos', 'windows', 'android', 'linux', 'ios'];
+// harmony = HarmonyOS NEXT(鸿蒙 5/6,不能装 .apk)。admin 2026-11-26:官网要留鸿蒙下载位;发布里有 .hap 才出按钮。
+export const PLATFORM_ORDER = ['macos', 'windows', 'android', 'harmony', 'linux', 'ios'];
 export const ANDROID_ROOT = 'https://modelscope.cn/datasets/SmartFlowAI/agent-network-releases/resolve/master/android';
 
 export const assetArchitecture = (name) => {
   if (/android-universal|\.apk$/i.test(name)) return 'universal';
+  if (/\.hap$/i.test(name)) return 'arm64';
   if (/(?:aarch64|arm64)/i.test(name)) return 'arm64';
   if (/(?:x64|x86_64|amd64)/i.test(name)) return 'x64';
   return null;
@@ -36,6 +38,11 @@ export const classifyInstallAsset = (name) => {
   if (lower.endsWith('.deb')) return { platform: 'linux', kind: 'deb', role: 'install' };
   if (lower.endsWith('.appimage')) return { platform: 'linux', kind: 'appimage', role: 'install' };
   if (lower.endsWith('.apk')) return { platform: 'android', kind: 'apk', role: 'install' };
+  // 2026-11-27:目前发布里的 .hap 是开发签名内测包,只有签名里登记过 UDID 的设备能装。
+  // 归成 devtest:不当成普通安装包出大按钮、也不进「推荐下载」,页面只给开发者一个小链接。
+  // 将来上架 / 公开签名的包换个文件名约定(如 _harmony-release.hap)再归 install。
+  if (lower.endsWith('-release.hap') || lower.endsWith('_harmony-release.hap')) return { platform: 'harmony', kind: 'hap', role: 'install' };
+  if (lower.endsWith('.hap')) return { platform: 'harmony', kind: 'hap', role: 'devtest' };
   if (lower.endsWith('.ipa')) return { platform: 'ios', kind: 'ipa', role: 'audit' };
   return null;
 };
@@ -79,16 +86,42 @@ const assetRecord = (releaseTag, version, asset) => {
   };
 };
 
-const kindRank = { dmg: 0, nsis: 0, deb: 0, apk: 0, ipa: 0, msi: 1, appimage: 1 };
+export const kindRank = { dmg: 0, nsis: 0, deb: 0, apk: 0, hap: 0, ipa: 0, msi: 1, appimage: 1 };
 
-export const catalogFromRelease = (release, version) => (release?.assets ?? [])
+const sortInstallAssets = (assets) => assets.sort((left, right) => (
+  PLATFORM_ORDER.indexOf(left.platform) - PLATFORM_ORDER.indexOf(right.platform)
+  || (kindRank[left.kind] ?? 9) - (kindRank[right.kind] ?? 9)
+  || left.name.localeCompare(right.name)
+));
+
+export const catalogFromRelease = (release, version) => sortInstallAssets((release?.assets ?? [])
   .map((asset) => assetRecord(release.tag_name, version, asset))
-  .filter(Boolean)
-  .sort((left, right) => (
-    PLATFORM_ORDER.indexOf(left.platform) - PLATFORM_ORDER.indexOf(right.platform)
-    || (kindRank[left.kind] ?? 9) - (kindRank[right.kind] ?? 9)
-    || left.name.localeCompare(right.name)
-  ));
+  .filter(Boolean));
+
+export const catalogFromFallbackDownloads = (downloads, version) => {
+  if (!Array.isArray(downloads)) return [];
+  const seen = new Set();
+  const assets = [];
+  for (const entry of downloads) {
+    const direct = publicGithubDownloadUrl(entry?.url);
+    if (!direct) continue;
+    const urlName = decodeURIComponent(direct.split('/').pop() ?? '');
+    const name = typeof entry?.name === 'string' && entry.name.trim()
+      ? entry.name.split('/').pop()
+      : urlName;
+    if (!name || seen.has(name)) continue;
+    if (urlName && urlName !== name) continue;
+    const record = assetRecord(`desktop-v${version}`, version, {
+      name,
+      size: entry?.size,
+      browser_download_url: direct,
+    });
+    if (!record) continue;
+    seen.add(name);
+    assets.push(record);
+  }
+  return sortInstallAssets(assets);
+};
 
 export const catalogFromUrls = (urls, version) => {
   const seen = new Set();
@@ -106,7 +139,7 @@ export const catalogFromUrls = (urls, version) => {
     seen.add(filename);
     assets.push(record);
   }
-  return assets;
+  return sortInstallAssets(assets);
 };
 
 export const groupPlatforms = (assets) => PLATFORM_ORDER.map((id) => ({
@@ -140,10 +173,13 @@ const resolveDesktopCatalog = async (fetchImpl = fetch) => {
     const manifest = await fetchJson(fetchImpl, DESKTOP_UPDATE_FALLBACK_URL);
     const version = manifest?.version;
     if (typeof version !== 'string') throw error;
-    const assets = catalogFromUrls(
-      Object.values(manifest.platforms ?? {}).map((entry) => entry?.url),
-      version,
-    );
+    const fromDownloads = catalogFromFallbackDownloads(manifest.downloads, version);
+    const assets = fromDownloads.length > 0
+      ? fromDownloads
+      : catalogFromUrls(
+          Object.values(manifest.platforms ?? {}).map((entry) => entry?.url),
+          version,
+        );
     if (assets.length === 0) throw error;
     return {
       version,

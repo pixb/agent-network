@@ -5,6 +5,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import secretFixtures from "./node-files-secret-fixtures.json";
 import {
   NODE_FILES_LIST_MAX,
   NODE_FILE_READ_MAX_BYTES,
@@ -93,29 +94,21 @@ describe("normalizeNodeRelPath", () => {
   });
 });
 
-describe("secretReasonFor (pure deny rules)", () => {
-  const secret = [
-    ".env", ".env.local", "app/.env.production", ".ENV", ".envrc",
-    "certs/server.pem", "tls/app.key", "SERVER.PEM", "keys/id_rsa", "id_ed25519.pub",
-    "auth.json", "codex/auth.json", "credentials", "aws/credentials.json", "store.p12", "cert.pfx",
-    ".npmrc", "user.npmrc", ".netrc", ".git-credentials",
-    ".anet/config.json", ".anet/nodes/demo-node/config.json", ".anet/config.json.bak-20260101",
-    ".git", ".git/config", "sub/.git/HEAD",
-    "codex-home", "nodes/x/codex-home/sessions/r.jsonl", ".codex/auth", ".grok/session.json", ".claude/settings.local.json",
-    ".ssh/known_hosts", ".gnupg/pubring.kbx", ".aws/config",
-  ];
-  const fine = [
-    "README.md", "src/environment.ts", "src/env.ts", "keys.ts", "monkey.ts", "identity.md", "src/id.ts",
-    "config.json", "configs/config.json", "app/config.json", ".anet/nodes/demo-node/run.log",
-    "docs/credential-rotation.md", "node_modules/pkg/index.js", ".github/workflows/ci.yml", "package.json",
-  ];
-  for (const p of secret) test(`secret: ${p}`, () => expect(secretReasonFor(p)).toBe("secret"));
-  for (const p of fine) test(`not secret: ${p}`, () => expect(secretReasonFor(p)).toBeNull());
+describe("secretReasonFor (pure deny rules — aligned 1:1 with node-files-secret-fixtures.json)", () => {
+  for (const c of secretFixtures as Array<{ name: string; root_abs: string; rel_posix: string; secret: "secret" | null; no_descend: "secret" | "skipped" | null }>) {
+    test(`fixture ${c.name}: ${c.rel_posix || "(root)"}`, () => {
+      expect(secretReasonFor(c.rel_posix, c.root_abs)).toBe(c.secret);
+      expect(noDescendReasonFor(c.rel_posix, c.root_abs)).toBe(c.no_descend);
+    });
+  }
 
   test("the work dir's own ancestors count as directories, never as a file name", () => {
     expect(secretReasonFor("notes.md", "/home/user/.claude/projects/p")).toBe("secret");
     expect(secretReasonFor("", "/home/user/.codex")).toBe("secret");
     expect(secretReasonFor("config.json", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
+    expect(secretReasonFor("secrets.env", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
+    expect(secretReasonFor("local-ipc.json", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
+    expect(secretReasonFor("vault-grants.json", "/srv/demo/.anet/nodes/demo-node")).toBe("secret");
     expect(secretReasonFor("run.log", "/srv/demo/.anet/nodes/demo-node")).toBeNull();
     // A work dir that happens to be named like a secret file is still browsable.
     expect(secretReasonFor("", "/srv/credentials-service")).toBeNull();

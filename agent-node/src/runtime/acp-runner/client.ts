@@ -9,6 +9,7 @@ import { withWindowsChildPath } from "../../shared/windows-child-env.js";
 import { EventEmitter } from "events";
 import { readFileSync, writeFileSync } from "fs";
 import { basename, relative, resolve } from "path";
+import { registerManagedChild, unregisterManagedChild } from "../managed-child-registry.js";
 
 export interface JsonRpcRequest<P = unknown> {
   jsonrpc: "2.0";
@@ -63,6 +64,7 @@ export class GrokAcpClient extends EventEmitter {
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private rxBuffer = "";
   private closed = false;
+  private spawnError: Error | null = null;
   private cwd = process.cwd();
   // #211 — Activity heartbeat. Every successfully parsed JSON-RPC frame on
   // stdout (notification, response, or server-to-client request) bumps
@@ -89,7 +91,7 @@ export class GrokAcpClient extends EventEmitter {
     return this.lastIncomingAt;
   }
 
-  start(opts: { cwd?: string; env?: NodeJS.ProcessEnv; binary?: string; model?: string; argv?: string[] } = {}): void {
+  start(opts: { cwd?: string; env?: NodeJS.ProcessEnv; omitEnvKeys?: Iterable<string>; binary?: string; model?: string; argv?: string[]; nodeDir?: string; warn?: (msg: string) => void } = {}): void {
     if (this.child) throw new Error(`${this.runtimeLabel} ACP client already started`);
     this.cwd = resolve(opts.cwd ?? process.cwd());
     const bin = opts.binary ?? "grok";
@@ -97,11 +99,28 @@ export class GrokAcpClient extends EventEmitter {
     // 2026-11-22 —— Windows 上子进程直接继承 daemon 的 process.env 时，计划任务/服务启动的
     // PATH 常常缺 System32\WindowsPowerShell\v1.0，agy 的 shell 工具会报
     // "exec: powershell not found"（闻星真机）。只**补缺**，不改 daemon 自己的 env。
+    const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...opts.env };
+    if (opts.omitEnvKeys) {
+      for (const key of opts.omitEnvKeys) delete mergedEnv[key];
+    }
     this.child = spawn(bin, opts.argv ?? grokAgentStdioArgs(opts.model), {
       cwd: this.cwd,
-      env: withWindowsChildPath({ ...process.env, ...opts.env }),
+      env: withWindowsChildPath(mergedEnv),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    const managedAcpRecord = opts.nodeDir && this.child.pid
+      ? registerManagedChild(opts.nodeDir, {
+          kind: "acp-turn-child",
+          pid: this.child.pid,
+          detached: false,
+          warn: opts.warn,
+        })
+      : null;
+    const clearManagedAcp = () => {
+      if (opts.nodeDir && managedAcpRecord) {
+        unregisterManagedChild(opts.nodeDir, managedAcpRecord.pid, managedAcpRecord.startTicks, opts.warn);
+      }
+    };
 
     this.child.stdout.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => this.onStdout(chunk));
@@ -109,14 +128,23 @@ export class GrokAcpClient extends EventEmitter {
     this.child.stderr.on("data", (chunk: string) => this.emit("stderr", chunk));
     this.child.on("exit", (code, signal) => {
       this.closed = true;
+      clearManagedAcp();
       this.emit("exit", { code, signal });
       for (const [, p] of this.pending) p.reject(new Error(`${this.runtimeLabel} ACP child exited (code=${code} signal=${signal})`));
       this.pending.clear();
     });
-    this.child.on("error", (err) => this.emit("error", err));
+    this.child.on("error", (err) => {
+      this.closed = true;
+      clearManagedAcp();
+      this.spawnError = err;
+      for (const [, p] of this.pending) p.reject(err);
+      this.pending.clear();
+      if (this.listenerCount("error") > 0) this.emit("error", err);
+    });
   }
 
   async request<R = unknown, P = unknown>(method: string, params?: P, timeoutMs = 30_000): Promise<R> {
+    if (this.spawnError) throw this.spawnError;
     if (!this.child || this.closed) throw new Error(`${this.runtimeLabel} ACP client not started or already exited`);
     const id = this.nextId++;
     const payload: JsonRpcRequest<P> = { jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) };
@@ -367,7 +395,8 @@ export class GrokAcpClient extends EventEmitter {
     const abs = resolve(this.cwd, inputPath);
     const rel = relative(this.cwd, abs);
     if (rel === "" || rel === ".." || rel.startsWith(`..${"/"}`) || rel.startsWith(`..${"\\"}`)) {
-      throw new Error(`path outside Grok runtime cwd: ${inputPath}`);
+      const label = this.runtimeLabel === "grok" ? "Grok" : this.runtimeLabel;
+      throw new Error(`path outside ${label} runtime cwd: ${inputPath}`);
     }
     if (!basename(abs)) throw new Error(`invalid path: ${inputPath}`);
     return abs;
@@ -410,13 +439,19 @@ function looksLikeGrokBalanceExhausted(message: string, data: unknown): boolean 
 /** Test-only export: the error text the ACP produces (see the 402 hint above). */
 export const formatJsonRpcErrorForTest = formatJsonRpcError;
 
+function balanceHintFor(runtimeLabel: string): string {
+  if (runtimeLabel === "grok") return GROK_BALANCE_HINT;
+  return `${runtimeLabel} 账号额度耗尽(402):检查账号额度或切换账号;这不是网络、模型或节点的问题`;
+}
+
 function formatJsonRpcError(error: JsonRpcError["error"], runtimeLabel = "grok"): string {
   const base = `${runtimeLabel} ACP error ${error.code}: ${error.message}`;
   const balance = looksLikeGrokBalanceExhausted(error.message ?? "", error.data);
-  if (error.data === undefined) return balance ? `${base} — ${GROK_BALANCE_HINT}` : base;
+  const hint = balance ? balanceHintFor(runtimeLabel) : "";
+  if (error.data === undefined) return balance ? `${base} — ${hint}` : base;
   let data: string;
   try { data = JSON.stringify(error.data); }
   catch { data = String(error.data); }
   if (data.length > 1000) data = `${data.slice(0, 1000)}...`;
-  return balance ? `${base} data=${data} — ${GROK_BALANCE_HINT}` : `${base} data=${data}`;
+  return balance ? `${base} data=${data} — ${hint}` : `${base} data=${data}`;
 }

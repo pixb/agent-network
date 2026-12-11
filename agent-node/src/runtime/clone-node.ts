@@ -18,14 +18,18 @@
 import { spawn } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   constants as fsConstants,
   copyFileSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -44,6 +48,8 @@ import {
   type CreateNodeDeps,
 } from "./create-node-daemon.js";
 import { writeCreatedOpencodeProfile } from "./opencode-create-profile.js";
+import { readIndependentNodeEnv, scopedSecretJson } from "../shared/scoped-secret-env.js";
+import { validScopedSecretKey } from "../shared/scoped-secret-contract.js";
 
 /** Same rule as agent-network/src/project-key.ts encodeCwd (claude-code's project dir). */
 export function encodeCwd(cwd: string): string {
@@ -139,6 +145,71 @@ export function cloneHubUrl(_source: Record<string, unknown>, daemonHub: string)
  * MCP Authorization header), never `.anet`, never symlinks. */
 export const CLONE_SEED_FILES = ["AGENTS.md", "CLAUDE.md"] as const;
 const SEED_MAX_BYTES = 256 * 1024;
+
+/** Project-level skills directories carried when fork/clone creates a new folder (copy_skills !== false). */
+export const CLONE_SKILL_DIRS = [
+  ".claude/skills",
+  ".agents/skills",
+  ".grok/skills",
+  ".opencode/skill",
+  ".opencode/skills",
+  ".gemini/skills",
+] as const;
+const SKILL_FILE_MAX_BYTES = 1024 * 1024;
+const SKILL_TOTAL_MAX_BYTES = 10 * 1024 * 1024;
+const SKILL_TOTAL_MAX_FILES = 500;
+
+function copySkillTreeBounded(
+  from: string,
+  to: string,
+  budget: { files: number; bytes: number },
+): number {
+  let st;
+  try { st = lstatSync(from); } catch { return 0; }
+  if (!st.isDirectory() || st.isSymbolicLink()) return 0;
+  mkdirSync(to, { recursive: true, mode: 0o700 });
+  let copied = 0;
+  for (const name of readdirSync(from)) {
+    if (name === ".git" || name === "node_modules" || name === "auth.json") continue;
+    if (budget.files <= 0 || budget.bytes <= 0) break;
+    const a = join(from, name);
+    const b = join(to, name);
+    let child;
+    try { child = lstatSync(a); } catch { continue; }
+    if (child.isSymbolicLink()) continue;
+    if (child.isDirectory()) {
+      copied += copySkillTreeBounded(a, b, budget);
+    } else if (child.isFile()) {
+      if (child.size > SKILL_FILE_MAX_BYTES || child.size > budget.bytes) continue;
+      if (existsSync(b)) continue;
+      try {
+        copyFileSync(a, b, fsConstants.COPYFILE_EXCL);
+        chmodSync(b, 0o600);
+        budget.files -= 1;
+        budget.bytes -= child.size;
+        copied += 1;
+      } catch { /* skip unreadable or racing files */ }
+    }
+  }
+  return copied;
+}
+
+/** Copy project-level skills directories from sourceWorkdir to targetWorkdir (no symlinks, bounded size). */
+export function copyCloneSkills(sourceWorkdir: string, targetWorkdir: string): string[] {
+  if (resolve(sourceWorkdir) === resolve(targetWorkdir)) return [];
+  const budget = { files: SKILL_TOTAL_MAX_FILES, bytes: SKILL_TOTAL_MAX_BYTES };
+  const copiedDirs: string[] = [];
+  for (const rel of CLONE_SKILL_DIRS) {
+    const from = join(sourceWorkdir, rel);
+    let st;
+    try { st = lstatSync(from); } catch { continue; }
+    if (!st.isDirectory() || st.isSymbolicLink()) continue;
+    const to = join(targetWorkdir, rel);
+    const count = copySkillTreeBounded(from, to, budget);
+    if (count > 0) copiedDirs.push(rel);
+  }
+  return copiedDirs;
+}
 
 export function seedCloneInstructions(sourceWorkdir: string, targetWorkdir: string,
   rename?: { from: string; to: string }): string[] {
@@ -412,6 +483,9 @@ export interface CloneRequestBody {
   source_node_id?: string;
   source_alias?: string;
   copy_session?: boolean;
+  copy_secrets?: boolean;
+  copy_skills?: boolean;
+  copy_rules?: boolean;
   workdir_policy?: string;
   channels?: unknown;
 }
@@ -419,10 +493,188 @@ export interface CloneRequestBody {
 interface ClonePull {
   ok?: boolean;
   error?: string;
+  network_id?: string;
   node_spec?: { name?: string; runtime?: string; model?: string | null };
   child_token?: string;
   env_blob?: Record<string, string>;
   clone?: CloneRequestBody;
+}
+
+const RUNTIME_LABEL_ALIASES: Readonly<Record<string, string>> = {
+  "opencode-sdk": "opencode-cli",
+  opencode: "opencode-cli",
+  "antigravity-sdk": "antigravity-acp",
+  antigravity: "antigravity-acp",
+  "antigravity-cli": "antigravity-acp",
+  agy: "antigravity-acp",
+};
+
+export function normalizeClonedRuntime(raw: string): string {
+  return RUNTIME_LABEL_ALIASES[raw] ?? raw;
+}
+
+const FORBIDDEN_CLONE_SECRET_KEY_RX = /^(COMMHUB_TOKEN|COMMHUB_AUTH_TOKEN|ANET_TOKEN|ANET_AUTH_TOKEN|AUTH_TOKEN)$/i;
+const FORBIDDEN_CLONE_SECRET_VAL_RX = /^(ntok_|utok_|atok_)/i;
+
+function filterClonedSecretMap(raw: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v !== "string") continue;
+    if (!validScopedSecretKey(k) || FORBIDDEN_CLONE_SECRET_KEY_RX.test(k)) continue;
+    if (!v || Buffer.byteLength(v) > 8192 || v.includes("\0") || FORBIDDEN_CLONE_SECRET_VAL_RX.test(v)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function readLegacySecretsEnvFile(nodeDir: string): Record<string, string> {
+  const path = join(nodeDir, "secrets.env");
+  if (!existsSync(path)) return {};
+  const before = lstatSync(path);
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
+  let text = "";
+  try {
+    const st = fstatSync(fd);
+    if (
+      !st.isFile() || before.isSymbolicLink() || st.nlink !== 1 || st.dev !== before.dev || st.ino !== before.ino
+      || st.size > 256 * 1024
+      || (process.getuid && st.uid !== process.getuid())
+      || (process.platform !== "win32" && (st.mode & 0o077))
+    ) {
+      throw new Error("unsafe_legacy_secrets_env");
+    }
+    text = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+  const raw: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const body = trimmed.startsWith("export ") ? trimmed.slice(7).trim() : trimmed;
+    const eq = body.indexOf("=");
+    if (eq <= 0) continue;
+    const key = body.slice(0, eq).trim();
+    let val = body.slice(eq + 1).trim();
+    if ((val.startsWith("\"") && val.endsWith("\"")) || (val.startsWith("'") && val.endsWith("'"))) {
+      const q = val[0];
+      val = val.slice(1, -1);
+      if (q === "\"") val = val.replace(/\\"/g, "\"").replace(/\\\\/g, "\\");
+    }
+    raw[key] = val;
+  }
+  return filterClonedSecretMap(raw);
+}
+
+export interface CopyClonedSecretsResult {
+  nodeSecretsCopied: number;
+  daemonScopedCopied: number;
+  legacyEnv: Record<string, string>;
+}
+
+/**
+ * Copy source node's own secrets locally on the Daemon host (0 plaintext through Hub):
+ *   1. `<sourceNodeDir>/node-secrets.json` → `<targetNodeDir>/node-secrets.json` (rewritten node_id)
+ *   2. `<daemonDir>/scoped-secrets.json` `nodes[sourceNodeId]` → `nodes[targetNodeId]` (under `.scoped-secrets.lock`)
+ *   3. Legacy `<sourceNodeDir>/secrets.env` → returned as filtered env map (never copies ntok_/utok_).
+ */
+export function copyClonedNodeSecrets(input: {
+  sourceNodeDir: string;
+  targetNodeDir: string;
+  sourceNodeId?: string | null;
+  targetNodeId: string;
+  networkId: string;
+  daemonDir?: string | null;
+  daemonNodeId?: string | null;
+  warn?: (msg: string) => void;
+}): CopyClonedSecretsResult {
+  const warn = input.warn ?? (() => {});
+  let nodeSecretsCopied = 0;
+  let daemonScopedCopied = 0;
+  let legacyEnv: Record<string, string> = {};
+
+  // 1. Independent node-secrets.json
+  const srcNodeSecretsPath = join(input.sourceNodeDir, "node-secrets.json");
+  if (existsSync(srcNodeSecretsPath) && input.networkId) {
+    try {
+      let ownValues: Record<string, string> = {};
+      try {
+        ownValues = readIndependentNodeEnv(input.sourceNodeDir);
+      } catch {
+        const s = scopedSecretJson(srcNodeSecretsPath);
+        if (
+          s?.schema === 1 && s?.values && typeof s.values === "object" && !Array.isArray(s.values)
+          && (!input.sourceNodeId || s.node_id === input.sourceNodeId)
+        ) {
+          ownValues = s.values as Record<string, string>;
+        }
+      }
+      const filtered = filterClonedSecretMap(ownValues);
+      const keys = Object.keys(filtered);
+      if (keys.length > 0 && keys.length <= 128) {
+        mkdirSync(input.targetNodeDir, { recursive: true, mode: 0o700 });
+        atomicWriteJson(join(input.targetNodeDir, "node-secrets.json"), {
+          schema: 1,
+          node_id: input.targetNodeId,
+          network_id: input.networkId,
+          revision: 0,
+          values: filtered,
+        });
+        nodeSecretsCopied = keys.length;
+      }
+    } catch (e: any) {
+      warn(`[clone-node] node-secrets.json copy skipped: ${e?.message || e}`);
+    }
+  }
+
+  // 2. Daemon-scoped per-node secrets (<daemonDir>/scoped-secrets.json -> nodes[sourceNodeId])
+  if (input.daemonDir && input.daemonNodeId && input.sourceNodeId && input.networkId) {
+    const storePath = join(input.daemonDir, "scoped-secrets.json");
+    if (existsSync(storePath)) {
+      const lockPath = join(input.daemonDir, ".scoped-secrets.lock");
+      let fd: number | null = null;
+      try {
+        fd = openSync(lockPath, "wx", 0o600);
+        const s = scopedSecretJson(storePath);
+        if (
+          s?.schema === 1
+          && s.network_id === input.networkId
+          && s.daemon_node_id === input.daemonNodeId
+          && Number.isSafeInteger(s.revision) && s.revision >= 0
+          && s.nodes && typeof s.nodes === "object" && !Array.isArray(s.nodes)
+        ) {
+          const srcOwn = s.nodes[input.sourceNodeId];
+          if (srcOwn && typeof srcOwn === "object" && !Array.isArray(srcOwn)) {
+            const filtered = filterClonedSecretMap(srcOwn as Record<string, unknown>);
+            const keys = Object.keys(filtered);
+            const nodeCount = Object.keys(s.nodes).length;
+            if (keys.length > 0 && keys.length <= 128 && (Object.hasOwn(s.nodes, input.targetNodeId) || nodeCount < 200)) {
+              s.nodes[input.targetNodeId] = filtered;
+              s.revision += 1;
+              atomicWriteJson(storePath, s);
+              daemonScopedCopied = keys.length;
+            }
+          }
+        }
+      } catch (e: any) {
+        warn(`[clone-node] daemon scoped-secrets copy skipped: ${e?.message || e}`);
+      } finally {
+        if (fd !== null) {
+          try { closeSync(fd); } catch { /* ignore */ }
+          try { unlinkSync(lockPath); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  // 3. Legacy <sourceNodeDir>/secrets.env
+  try {
+    legacyEnv = readLegacySecretsEnvFile(input.sourceNodeDir);
+  } catch (e: any) {
+    warn(`[clone-node] legacy secrets.env copy skipped: ${e?.message || e}`);
+  }
+
+  return { nodeSecretsCopied, daemonScopedCopied, legacyEnv };
 }
 
 export async function handleCloneNodeDoorbell(
@@ -444,6 +696,7 @@ export async function handleCloneNodeDoorbell(
   const alias = req.clone.source_alias;
   const policy = req.clone.workdir_policy === "share_source" ? "share_source" : "new_empty";
   const copySession = req.clone.copy_session !== false;
+  const copySecrets = req.clone.copy_secrets === true;
   const sourceWorkdir = sourceWorkdirFor(deps.workDir, alias);
   const nodesRoot = join(sourceWorkdir, ".anet", "nodes");
   const sourceDirName = resolveChildDirName(nodesRoot, alias);
@@ -466,7 +719,8 @@ export async function handleCloneNodeDoorbell(
     }).catch(() => {});
     return;
   }
-  const runtime = typeof source.runtime === "string" ? source.runtime : (req.node_spec.runtime || "");
+  const rawRuntime = typeof source.runtime === "string" ? source.runtime : (req.node_spec.runtime || "");
+  const runtime = normalizeClonedRuntime(rawRuntime);
   if (deps.allowedRuntimes && deps.allowedRuntimes.length > 0 && !deps.allowedRuntimes.includes(runtime)) {
     await deps.callCommHub("ack_create_request", {
       request_id, status: "rejected", error: `runtime_not_in_local_allowlist: ${runtime}`,
@@ -496,8 +750,14 @@ export async function handleCloneNodeDoorbell(
   }
   deps.log(`[clone-node] workdir ${childWorkDir} — ${disk.workdirReason}`);
   if (policy === "new_empty") {
-    const seeded = seedCloneInstructions(sourceWorkdir, childWorkDir, { from: alias, to: req.node_spec.name });
-    if (seeded.length) deps.log(`[clone-node] seeded ${seeded.join(", ")} from ${sourceWorkdir}`);
+    if (req.clone.copy_rules !== false) {
+      const seeded = seedCloneInstructions(sourceWorkdir, childWorkDir, { from: alias, to: req.node_spec.name });
+      if (seeded.length) deps.log(`[clone-node] seeded ${seeded.join(", ")} from ${sourceWorkdir}`);
+    }
+    if (req.clone.copy_skills !== false) {
+      const copiedSkills = copyCloneSkills(sourceWorkdir, childWorkDir);
+      if (copiedSkills.length) deps.log(`[clone-node] copied skills ${copiedSkills.join(", ")} from ${sourceWorkdir}`);
+    }
   }
 
   const childDir = join(childWorkDir, ".anet", "nodes", childDirName);
@@ -545,11 +805,16 @@ export async function handleCloneNodeDoorbell(
       }
     }
   }
+  const effectiveNetworkId = (typeof source.network_id === "string" && source.network_id)
+    ? source.network_id
+    : (deps.providerScope?.networkId || req.network_id || "");
   const { config, skipped } = buildClonedConfig({
-    source, name: req.node_spec.name, nodeId, token: req.child_token,
+    source: { ...source, ...(runtime ? { runtime } : {}) },
+    name: req.node_spec.name, nodeId, token: req.child_token,
     hubUrl: cloneHubUrl(source, deps.hubUrl),
     session, targetWorkdir: childWorkDir,
   });
+  if (!config.network_id && effectiveNetworkId) config.network_id = effectiveNetworkId;
   if (Array.isArray(req.clone.channels) && !config.channels) {
     const ch = safeChannels(req.clone.channels, skipped);
     if (ch) config.channels = ch;
@@ -591,8 +856,53 @@ export async function handleCloneNodeDoorbell(
     }).catch(() => {});
     return;
   }
+
+  // Bind cloned child to the owning Daemon's scoped secrets store (same as create_node),
+  // so it inherits Daemon-level defaults and any per-node secrets copied below.
+  const daemonDir = deps.providerScope
+    ? join(deps.workDir, ".anet", "nodes", deps.providerScope.alias)
+    : null;
+  if (deps.providerScope && daemonDir && effectiveNetworkId) {
+    try {
+      atomicWriteJson(join(childDir, "secrets-source.json"), {
+        schema: 1,
+        daemon_dir: daemonDir,
+        network_id: effectiveNetworkId,
+        daemon_node_id: deps.providerScope.daemonId,
+        node_id: nodeId,
+      });
+    } catch (e: any) {
+      deps.warn(`[clone-node] secrets-source.json write failed: ${e?.message || e}`);
+    }
+  }
+
+  let mergedEnvBlob: Record<string, string> = {};
+  if (copySecrets) {
+    const sourceNodeId = req.clone.source_node_id
+      || (typeof source.node_id === "string" ? source.node_id : null);
+    const copiedSecrets = copyClonedNodeSecrets({
+      sourceNodeDir,
+      targetNodeDir: childDir,
+      sourceNodeId,
+      targetNodeId: nodeId,
+      networkId: effectiveNetworkId,
+      daemonDir,
+      daemonNodeId: deps.providerScope?.daemonId ?? null,
+      warn: deps.warn,
+    });
+    const legacyCount = Object.keys(copiedSecrets.legacyEnv).length;
+    if (copiedSecrets.nodeSecretsCopied || copiedSecrets.daemonScopedCopied || legacyCount) {
+      deps.log(
+        `[clone-node] copied secrets: node_secrets=${copiedSecrets.nodeSecretsCopied}, daemon_scoped=${copiedSecrets.daemonScopedCopied}, legacy_env=${legacyCount}`,
+      );
+    }
+    mergedEnvBlob = { ...copiedSecrets.legacyEnv };
+  }
   if (req.env_blob && Object.keys(req.env_blob).length > 0) {
-    try { writeChildSecretsEnv(childWorkDir, childDirName, req.env_blob, deps.serializeEnvLocal); }
+    mergedEnvBlob = { ...mergedEnvBlob, ...req.env_blob };
+  }
+  if (Object.keys(mergedEnvBlob).length > 0) {
+    try { writeChildSecretsEnv(childWorkDir, childDirName, mergedEnvBlob, deps.serializeEnvLocal); }
     catch (e: any) { deps.warn(`[clone-node] secrets.env write failed: ${e?.message || e}`); }
   }
 
@@ -622,22 +932,47 @@ export async function handleCloneNodeDoorbell(
     }).catch(() => {});
     return;
   }
+  let cloneEpoch: number | null = null;
+  let stopDaemonMod: typeof import("./stop-daemon.js") | null = null;
   if (childPid > 0) {
     try {
-      const { recordSpawnedChild } = await import("./stop-daemon.js");
-      recordSpawnedChild(nodeId, req.node_spec.name, childPid);
+      stopDaemonMod = await import("./stop-daemon.js");
+      cloneEpoch = stopDaemonMod.recordSpawnedChild(nodeId, req.node_spec.name, childPid);
     } catch (e: any) {
       deps.warn(`[clone-node] childrenMap record failed: ${e?.message || e}`);
     }
   }
+  const isLifecycleSuperseded = (): boolean =>
+    cloneEpoch !== null && stopDaemonMod !== null
+    && stopDaemonMod.getChildLifecycleEpoch(nodeId) !== cloneEpoch;
   const waitMs = deps.capabilityCheckMs ?? 5_000;
-  if (waitMs > 0) await new Promise<void>((r) => setTimeout(r, waitMs));
-  if (childPid > 0) {
+  if (waitMs > 0) {
+    if (cloneEpoch !== null && stopDaemonMod !== null) {
+      const waited = await stopDaemonMod.waitForTimeoutOrLifecycleChange(nodeId, cloneEpoch, waitMs);
+      if (waited.superseded) {
+        deps.log(`[clone-node] capability check superseded by newer lifecycle action for ${nodeId}; acking 'started' without capability fail-fast`);
+        await deps.callCommHub("ack_create_request", {
+          request_id, status: "started", child_pid: childPid,
+        }).catch((e: any) => deps.warn(`[clone-node] superseded started ack failed: ${e?.message || e}`));
+        return;
+      }
+    } else {
+      await new Promise<void>((r) => setTimeout(r, waitMs));
+    }
+  }
+  if (childPid > 0 && !isLifecycleSuperseded()) {
     try { process.kill(childPid, 0); }
     catch {
+      if (isLifecycleSuperseded()) {
+        deps.log(`[clone-node] capability check superseded after old pid=${childPid} exited for ${nodeId}; acking 'started'`);
+        await deps.callCommHub("ack_create_request", {
+          request_id, status: "started", child_pid: childPid,
+        }).catch((e: any) => deps.warn(`[clone-node] superseded started ack failed: ${e?.message || e}`));
+        return;
+      }
       try {
-        const { forgetSpawnedChild } = await import("./stop-daemon.js");
-        forgetSpawnedChild(nodeId);
+        const { forgetSpawnedChild } = stopDaemonMod ?? await import("./stop-daemon.js");
+        forgetSpawnedChild(nodeId, childPid);
       } catch { /* ok */ }
       await deps.callCommHub("ack_create_request", {
         request_id, status: "runtime_capability_check_failed",

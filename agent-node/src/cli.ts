@@ -12,18 +12,34 @@
  */
 
 import { opencodeModelEffectiveSnapshot } from "./opencode-model-effective";
+import {
+  formatSkippedProviderTurnError,
+  unavailableModelsForSkippedProviders,
+  type SkippedOpenCodeV2Provider,
+} from "./runtime/opencode-v2-native-provider";
+import { collectOpenCodeDeliverableSecretKeys } from "./runtime/opencode-deliverable-secrets";
 import { launchedByCliVersionField, readLaunchedByCliVersion } from "./launched-by-cli-version";
 import { extractTurnResult, readSessionEntries } from "./runtime/opencode-copresence/late-reply-recover.js";
 import { capReplyText } from "./shared/reply-text-cap.js";
 
 
-import { clearLateReplyRecord, isTerminalLateReplyError, listLateReplyRecords, saveLateReplyRecord } from "./runtime/opencode-copresence/late-reply-store.js";
+import { clearLateReplyRecord, isStaleLateReplyRecord, isTerminalLateReplyError, listLateReplyRecords, saveLateReplyRecord } from "./runtime/opencode-copresence/late-reply-store.js";
 import { GET_TASK_TOOL_LINE, IDENTITY_POLL_DISCIPLINE_LINES, POLL_DISCIPLINE_LINES, POLL_STEP_LINES } from "./poll-discipline-guidance.js";
 import { MODEL_SWITCH_DEADLINE_MS, withDeadlineMs } from "./runtime/deadline.js";
 import { applyVariantConfig } from "./runtime/opencode-copresence/variant-config-apply.js";
 import { persistVariantToConfig, shouldPersistVariant, startupVariantPlan } from "./runtime/opencode-copresence/variant-persist.js";
 import { createPromptTracker } from "./shared/interactive-prompt.js";
+import { cancelActiveAcpTurn } from "./runtime/acp-runner/active-turn";
+import { createControlLane, createHandledIds } from "./control-lane";
+import { assertPrivateFile } from "./shared/private-file";
+import { exemptLoopbackFromProxy } from "./shared/loopback-no-proxy";
 import { applyAgentConfig } from "./runtime/opencode-copresence/agent-config-apply.js";
+import {
+  type OpenCodeUsageHeartbeatSnapshot,
+  type OpenCodeV2UsageSnapshot,
+  opencodeUsageCountersChanged,
+  toOpenCodeUsageHeartbeatSnapshot,
+} from "./runtime/opencode-copresence/usage";
 import { renameOverExistingSync } from "./shared/windows-rename-retry";
 import { createNodeSessionControlBridge, createSessionControlPin } from "./runtime/session-control-bridge.js";
 import { SOURCE_FORK_CAPABILITY } from "../../contracts/session-source-transport";
@@ -41,8 +57,11 @@ import {
   type CodexBinResolution,
 } from "./runtime/codex-bin";
 import { accessSync, constants as fsConstants } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { resolveAcpUploadMcpEntry } from "./runtime/acp-upload-mcp-entry";
 import { readFileSync, existsSync, writeFileSync, chmodSync, realpathSync, renameSync } from "fs";
 import { runtimeErrorReplyText } from "./runtime/unverified-reply-text";
+import { AcpTurnCancelledError, isTurnAbort, UserStoppedTurn } from "./runtime/user-stopped-turn";
 import { resolveOpencodeTimeout, describeOpencodeTimeout } from "./runtime/opencode-timeout";
 import { startTurnHeartbeat } from "./runtime/turn-heartbeat";
 import { envTransportFor } from "./runtime/env-transport.js";
@@ -57,6 +76,8 @@ import { activeNetworkTaskMarkerPathInCredentialDir } from "./runtime/grok-copre
 import { describeUnknownReasoningEfforts } from "./runtime/codex-models-cache-check.js";
 import { describeLargeCodexThreadBeforeResume } from "./runtime/codex-thread-size-check.js";
 import { nodeRolloutGuard, SDK_POINT_AT_NEWER_CODEX } from "./runtime/codex-rollout-guard-node.js";
+import { withFreshSessionRetryNote } from "./runtime/antigravity-acp/runtime";
+import { resolveReportedSessionId } from "./runtime/reported-session-id";
 import { describeMissingOrdinalFailure, probeCodexVersionCached } from "./runtime/codex-rollout-history-guard.js";
 import { codexLoginCheckIntervalFromEnv, createCodexLoginHealth, type CodexLoginHealth } from "./codex-login-health.js";
 import { reportedTask } from "./project-dir-mismatch.js";
@@ -72,11 +93,26 @@ import { followUpInputHash, followUpAnswerPrompt, type OwnedFollowUpAdapter } fr
 import { randomBytes } from "node:crypto";
 import { basename, dirname, join, isAbsolute, resolve } from "path";
 import { loadNodeSecrets, runNodeSecretProbeIfRequested } from "./node-secrets.js";
+import {
+  collectAllSecretKeyNames,
+  collectSecretKeys,
+  createSecretKeysHintTracker,
+  formatConfiguredSecretKeysGuidance,
+  prependConfiguredSecretKeysHint,
+} from "./node-secret-keys.js";
+import { acquireNodeInstanceLock, type NodeInstanceLockHandle } from "./node-instance-lock.js";
 import { currentTeamRulesOutcome } from "./runtime/team-rules-inject.js";
 import { hostname as osHostname, homedir } from "os";
 import { codexTuiAlignmentNotice } from "./codex-tui-alignment";
 import { packageRootFrom } from "./runtime/package-root";
 import { processRulesFileRequests, startRulesFilePolling } from "./runtime/rules-file";
+import {
+  createReconnectRegisterController,
+  formatSafeErrorSummary,
+  interruptibleSleep,
+  isPermanentHttpStatus,
+  registerWithStartupRetry,
+} from "./register-resilience";
 import { createAgyLoginManager } from "./runtime/agy-login";
 import { createLogRedactor, parseLogsTailParams, tailNodeLogs } from "./runtime/node-logs";
 import { chooseGrokBinary, grokBinaryPinToRecord, findVerifiedGrokCandidates, grokRecoveryHint } from "./runtime/grok-binary-pin";
@@ -119,6 +155,7 @@ import { sseAbandonGuidance } from "./sse-recovery-guidance";
 import {
   appendReadableAttachmentPaths,
   attachmentDescriptorsForRuntime,
+  extraLocalFileAttachmentsForRuntime,
   runtimeNeedsReadableAttachmentPrompt,
 } from "./runtime/readable-attachment-prompt";
 import {
@@ -127,6 +164,15 @@ import {
   logicalTaskIdFromInbox,
   type TaskRuntimeEvidenceReporter,
 } from "./task-runtime-evidence";
+import {
+  createTaskRemoteStageReporter,
+  postTaskStageToHub,
+  summarizeAcpUpdateForRemoteStage,
+  summarizeClaudeMessageForRemoteStage,
+  summarizeCodexEventForRemoteStage,
+  summarizeLiveStreamEventForRemoteStage,
+  summarizePhaseForRemoteStage,
+} from "./task-remote-stage";
 import type { AgentGoal } from "./goals/types";
 import { extractExplicitDelegation } from "./explicit-delegation";
 import { maskedEnv } from "./secret-mask";
@@ -174,7 +220,15 @@ import {
   PI_DEFAULT_LATE_ACK_MS,
 } from "./runtime/pi-rpc/timeout-resolve";
 import { piBusyProgressText, rolloverPiSession } from "./runtime/pi-rpc/runtime";
-import { attachLocalFileLinks } from "./runtime/reply-file-links";
+import { attachLocalFileLinks, type ReplyAttachment } from "./runtime/reply-file-links";
+import {
+  createHubSenderIsNodeOwnerProber,
+  isTrustedInboundLocalOwnerMessage,
+  mergeInboundAttachmentDescriptors,
+  resolveLocalFileMode,
+  type LocalFileMode,
+} from "./runtime/local-attachment-path";
+import { recordLocalReplyAttachmentsIndex } from "./runtime/local-reply-index";
 import { claudeAttemptsDetail, codexTimeoutDetail } from "./runtime/sdk-timeout-detail";
 import { compactionPressure } from "./runtime/compaction-pressure";
 import {
@@ -211,6 +265,10 @@ import {
   quotaRemediationHint,
 } from "./runtime/claude-error-classify";
 import {
+  readClaudeHubProviderState,
+  type ClaudeHubProviderSummary,
+} from "./runtime/claude-hub-provider";
+import {
   classifyRuntimeResult,
   formatClassificationError,
   formatClassificationForUser,
@@ -222,6 +280,7 @@ import { withTimeout, TimeoutError, resolveTimeoutMs } from "./util/timeout";
 import { startIdleWatchdog } from "./util/idle-guard";
 import { superviseChild } from "./util/supervise-child";
 import { buildNodeSseHeaders, formatSupersededError, generateInstanceId, parseSupersededFrame, SupersedeBackoff } from "./util/sse-node-identity";
+import { createSseSelfHealController, SSE_READ_IDLE_TIMEOUT_ENV } from "./util/sse-self-heal";
 import {
   validateLocalPatch,
   computeApplyMode as computeConfigApplyMode,
@@ -276,6 +335,7 @@ import {
   opencodeGenerationSupport,
 } from "./runtime/opencode-versions";
 import { createInboxDrainLane, drainInboxBatch } from "./runtime/inbox-drain-lane";
+import { isBenignAckRejection } from "./runtime/inbox-ack";
 import { shouldSkipTerminalTask } from "./runtime/terminal-task-guard";
 import {
   createDetachedInboxDispatcher,
@@ -286,7 +346,17 @@ import {
 import { formatInboxSkipLog } from "./inbox-skip-log";
 import { classifyInboundSkip, closeLowValueTask, closeSkippedTask, formatCloseOutcome, type HubToolCall } from "./inbox-skip-close";
 import { createSingleFlight } from "./util/single-flight";
+import {
+  captureAndScrubLauncherSecretHandshake,
+  computeBootShadowedKeys,
+  createHotSecretController,
+  isHotSecretActivationSupported,
+  resolveLauncherSecretHandshake,
+  terminateOwnedChildProcess,
+  type HotSecretController,
+} from "./runtime/hot-secrets.js";
 import { createCodexSessionManager } from "./runtime/codex-app-server/session-manager";
+import { closeCodexAppServerRuntime } from "./runtime/codex-app-server/shutdown";
 import { buildGrokChildEnv } from "./runtime/grok-child-env";
 import {
   collectKnownCredentialValues,
@@ -410,6 +480,8 @@ const peerReplyCapabilityCache = createPeerReplyCapabilityCache();
 // A node profile may intentionally override PATH for other runtimes, but it
 // must never replace the OpenCode executable/version selected by anet (or the
 // operator's original PATH for a direct agent-node launch).
+// Local servers are reached directly, never through a proxy (shared/loopback-no-proxy.ts).
+exemptLoopbackFromProxy();
 const INITIAL_OPENCODE_BIN = process.env.ANET_OPENCODE_BIN;
 const INITIAL_OPENCODE_VERSION = process.env.ANET_OPENCODE_VERSION;
 const INITIAL_LAUNCH_PATH = process.env.PATH || "";
@@ -420,6 +492,9 @@ const INITIAL_PI_BIN = process.env.ANET_PI_BIN;
 // 之前读一次。profile 里的 env 不该能改「我是被哪个 anet CLI 起的」这句话的真假。
 // 形状不对/没有 ⇒ undefined ⇒ 心跳里**完全不出现**这一格（见 launched-by-cli-version.ts）。
 const INITIAL_LAUNCHED_BY_CLI_VERSION = readLaunchedByCliVersion(process.env);
+// Round 5 ④: Read launcher secret handshake env vars ONCE at boot and scrub them immediately
+// from process.env so nested children (daemon, scripts, tmux, old CLI) NEVER inherit them.
+const RAW_LAUNCHER_SECRET_HANDSHAKE = captureAndScrubLauncherSecretHandshake(process.env);
 
 // ── 参数解析 ──
 const argv = process.argv.slice(2);
@@ -444,7 +519,7 @@ if (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(embeddedAgentNodeVersion)) {
 } else {
   try {
     // Try relative to the script location (works for both dev and npm install)
-    const scriptDir = new URL(".", import.meta.url).pathname;
+    const scriptDir = fileURLToPath(new URL(".", import.meta.url));
     for (const rel of ["../package.json", "../../package.json"]) {
       try {
         const pkg = JSON.parse(readFileSync(join(scriptDir, rel), "utf-8"));
@@ -679,19 +754,166 @@ applyDaemonExtraPath(fileConfig.daemonExtraPath);
 const nodeSecretsDir = configFilePath && basename(configFilePath) === "config.json"
   ? dirname(configFilePath)
   : "";
+const LAUNCHER_SECRET_HANDSHAKE = resolveLauncherSecretHandshake(RAW_LAUNCHER_SECRET_HANDSHAKE, fileConfig.node_id);
+const IS_RESPAWNED_GENERATION = LAUNCHER_SECRET_HANDSHAKE.isRespawnedGeneration;
+const missingRespawnSecretKeys = new Set<string>(LAUNCHER_SECRET_HANDSHAKE.missingRespawnSecretKeys);
+const knownRevokedSecretKeys = new Set<string>();
+let hubAuthoritativeRevokedNamesSynced = false;
+const replaceKnownRevokedSecretKeys = (names: readonly string[]) => {
+  knownRevokedSecretKeys.clear();
+  for (const k of names) knownRevokedSecretKeys.add(k);
+};
+const applyHubAuthoritativeRevokedKeys = (names: readonly string[]) => {
+  hubAuthoritativeRevokedNamesSynced = true;
+  replaceKnownRevokedSecretKeys(names);
+};
+const loadRevokedVaultKeyNames = async (dir: string): Promise<string[]> => {
+  if (!dir) return [];
+  const mod = await import("./runtime/vault-grants.js");
+  return mod.readRevokedVaultKeyNames(dir);
+};
+if (nodeSecretsDir) {
+  for (const k of await loadRevokedVaultKeyNames(nodeSecretsDir)) knownRevokedSecretKeys.add(k);
+}
+let opencodeSkippedProviders: SkippedOpenCodeV2Provider[] = [];
+let respawnScopedReadError: string | null = LAUNCHER_SECRET_HANDSHAKE.respawnScopedReadError;
+let vaultSyncBootState: "synced" | "offline_fallback" | "timeout_fallback" | null = null;
+let prestartSecretRevoked = false;
+let preStartRuntimePhase = true;
+let bootOuterEnvKeys: ReadonlySet<string> = new Set();
+let bootShadowedSecretKeys: ReadonlySet<string> = new Set();
+const initialManagedSecretKeys = new Set<string>();
+const {
+  ANET_MANAGED_BOOT_ID_ENV,
+  ANET_MANAGED_NODE_DIR_ENV,
+  ANET_MANAGED_NODE_ID_ENV,
+  cleanupStaleAttachScripts,
+  clearActiveTurnMarker,
+  countLiveOrphanManagedChildren,
+  markActiveTurnStarted,
+  reclaimOrphanManagedChildren,
+  scrubAnetManagedChildEnv,
+} = await import("./runtime/managed-child-registry.js");
+const { getProcessBootId, listLocalVaultGrantState } = await import("./runtime/vault-grants.js");
+const {
+  collectConfigEnvAttachExclusions,
+  hasInMemoryLegacyAttachBlock,
+  legacyAttachRecordPath,
+} = await import("./runtime/opencode-copresence/attach-tui.js");
+
+// Scrub any inherited outer node's ANET_MANAGED_* ownership markers BEFORE capturing
+// startupOuterEnv / bootOuterEnvKeys or spawning any child, and NEVER stamp them onto
+// agent-node's own global process.env (so non-managed long-lived children like tmux /
+// daemon children never inherit them). Pass ownedManagedChildEnv() explicitly ONLY to
+// owned runtime children.
+scrubAnetManagedChildEnv(process.env);
+// Capture startup outer env BEFORE loadNodeSecrets / readScopedNodeEnv / config.env /
+// vault-grants injection so V2 opencode-attach.sh can safely fall back to basic outer UI
+// vars if a secret/provider name collides with the attach allowlist.
+const startupOuterEnv: Readonly<NodeJS.ProcessEnv> = { ...process.env };
+const seenVaultSecretKeys = new Set<string>();
+function collectAttachExcludedEnvNames(): Set<string> {
+  const excluded = collectConfigEnvAttachExclusions(
+    fileConfig.env && typeof fileConfig.env === "object"
+      ? (fileConfig.env as Record<string, unknown>)
+      : null,
+  );
+  const dir = nodeSecretsDir || NODE_DIR;
+  if (dir) {
+    for (const k of collectAllSecretKeyNames(dir)) excluded.add(k);
+    try {
+      for (const g of listLocalVaultGrantState(dir)) {
+        if (g.env_name) excluded.add(g.env_name);
+      }
+    } catch { /* fail-safe: local vault store unreadable */ }
+  }
+  for (const k of initialManagedSecretKeys) excluded.add(k);
+  for (const k of knownRevokedSecretKeys) excluded.add(k);
+  for (const k of missingRespawnSecretKeys) excluded.add(k);
+  for (const k of seenVaultSecretKeys) excluded.add(k);
+  return excluded;
+}
+function shouldScanProcForLegacyAttach(dir: string): boolean {
+  if (!dir) return false;
+  return (
+    knownRevokedSecretKeys.size > 0
+    || prestartSecretRevoked
+    || hasInMemoryLegacyAttachBlock(dir)
+    || existsSync(legacyAttachRecordPath(dir))
+  );
+}
+function ownedManagedChildEnv(): Record<string, string> {
+  if (fileConfig.role === "host_supervisor") return {};
+  const dir = nodeSecretsDir || NODE_DIR;
+  return {
+    ...(fileConfig.node_id ? { [ANET_MANAGED_NODE_ID_ENV]: String(fileConfig.node_id) } : {}),
+    [ANET_MANAGED_BOOT_ID_ENV]: getProcessBootId(),
+    ...(dir ? { [ANET_MANAGED_NODE_DIR_ENV]: dir } : {}),
+  };
+}
+function buildLiveOwnedChildEnv(): Record<string, string> {
+  const managed = ownedManagedChildEnv();
+  const keys = () => [
+    ...new Set([...Object.keys(process.env), ...Object.keys(managed)]),
+  ].filter((k) => (Object.prototype.hasOwnProperty.call(managed, k) ? managed[k] !== undefined : process.env[k] !== undefined));
+  return new Proxy({} as Record<string, string>, {
+    ownKeys: () => keys(),
+    getOwnPropertyDescriptor: (_t, prop) => {
+      if (typeof prop !== "string") return undefined;
+      const val = Object.prototype.hasOwnProperty.call(managed, prop) ? managed[prop] : process.env[prop];
+      return val !== undefined ? { enumerable: true, configurable: true, value: val } : undefined;
+    },
+    get: (_t, prop) => {
+      if (typeof prop !== "string") return undefined;
+      return Object.prototype.hasOwnProperty.call(managed, prop) ? managed[prop] : process.env[prop];
+    },
+    has: (_t, prop) => {
+      if (typeof prop !== "string") return false;
+      return (Object.prototype.hasOwnProperty.call(managed, prop) && managed[prop] !== undefined) || process.env[prop] !== undefined;
+    },
+  });
+}
+
 try {
   loadNodeSecrets(nodeSecretsDir, process.env, {
-    explicitConfigKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
+    explicitConfigKeys: fileConfig.env && typeof fileConfig.env === "object"
+      ? Object.entries(fileConfig.env)
+          .filter(([k, v]) => !(v && typeof v === "object" && (v as { _envRef?: unknown })._envRef === k))
+          .map(([k]) => k)
+      : [],
     log: (line) => console.log(line),
   });
-  const { readScopedNodeEnv } = await import('./shared/scoped-secret-env.js');
-  const scopedEnv = nodeSecretsDir ? readScopedNodeEnv(nodeSecretsDir) : {};
-  for (const [key, value] of Object.entries(scopedEnv)) {
-    if (!Object.hasOwn(process.env, key) && typeof fileConfig.env?.[key] !== 'string') process.env[key] = value;
-  }
+  // #5675 PR-3 — capture startup outer env keys (before scoped secrets & config.env cross-name _envRef)
+  // and shadowing keys (outer process.env + legacy secrets.env + config.json plain/cross-name env).
+  bootOuterEnvKeys = new Set(Object.keys(process.env));
+  bootShadowedSecretKeys = computeBootShadowedKeys({
+    initialEnvKeys: bootOuterEnvKeys,
+    configEnv: fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env : null,
+  });
 } catch (e: any) {
   console.error(`[agent-node] ${e?.message || e}`);
   process.exit(1);
+}
+try {
+  const { readScopedNodeEnv } = await import('./shared/scoped-secret-env.js');
+  const scopedEnv = nodeSecretsDir ? readScopedNodeEnv(nodeSecretsDir) : {};
+  for (const [key, value] of Object.entries(scopedEnv)) {
+    if (!bootShadowedSecretKeys.has(key)) {
+      process.env[key] = value;
+      initialManagedSecretKeys.add(key);
+    }
+  }
+} catch (e: any) {
+  const errSummary = typeof e?.code === "string" && e.code
+    ? e.code
+    : (typeof e?.message === "string" && e.message.trim() ? e.message.trim().slice(0, 120) : "scoped_secret_read_failed");
+  if (IS_RESPAWNED_GENERATION) {
+    respawnScopedReadError = errSummary;
+    console.warn(`[agent-node] warning: failed to read scoped secrets on exit-75 respawn (${errSummary}); continuing online`);
+  } else {
+    console.error(`[agent-node] ${e?.message || e}`);
+    process.exit(1);
+  }
 }
 
 // Inject config.json `env` block into process.env, regardless of which load
@@ -724,6 +946,13 @@ if (fileConfig.env && typeof fileConfig.env === "object") {
       const refName = (v as any)._envRef;
       const refVal = process.env[refName];
       if (refVal === undefined || refVal === "") {
+        if (IS_RESPAWNED_GENERATION) {
+          // On exit-75 remote restart after a vault secret was revoked, stay online instead of
+          // exiting 1 and bricking the node; log key name only and surface missing key to Hub.
+          missingRespawnSecretKeys.add(refName);
+          console.warn(`[anet] warning: config.json env.${k} references missing secret "${refName}" after restart; continuing online without it`);
+          continue;
+        }
         // Don't silently fall through — that would let agent-node start with a
         // missing secret and fail mysteriously on the first LLM call. Fail
         // loud so the user sees the cause.
@@ -745,6 +974,9 @@ if (fileConfig.env && typeof fileConfig.env === "object") {
     console.warn(`[anet]      anet doctor`);
   }
 }
+// Again, now that the profile's own variables are in: a proxy set only in config.json `env`
+// was not visible to the first call above.
+exemptLoopbackFromProxy();
 
 const secretProbeCode = runNodeSecretProbeIfRequested();
 if (secretProbeCode !== null) process.exit(secretProbeCode);
@@ -906,8 +1138,14 @@ if (RUNTIME === "opencode") {
   else process.env.ANET_OPENCODE_SAFE_BASE = INITIAL_OPENCODE_SAFE_BASE;
 }
 
+// #5757: resolve the ACP upload MCP entry once at module scope — the #730 test transpiles
+// the per-runtime functions via new Function(), where `import.meta` is not valid.
+const ACP_UPLOAD_MCP_ENTRY = resolveAcpUploadMcpEntry(import.meta.url, { bunBin: process.env.BUN_BIN });
+
 const COMMHUB_URL = opts.url || opts.hub || process.env.COMMHUB_URL || fileConfig.hub || "http://127.0.0.1:9200";
-const MODEL = opts.model || process.env.MODEL || fileConfig.model;
+// Mutable for runtimes that support hot model switching (antigravity-acp updates
+// MODEL in place on config_update without restarting or losing in-process session).
+let MODEL = opts.model || process.env.MODEL || fileConfig.model;
 // #101 fix: when config.tools is absent the agent must still get the full
 // built-in toolset (WebFetch / WebSearch / Bash / Read / Write / Edit / Glob /
 // Grep / Task / NotebookEdit / ...). Earlier behavior set the SDK
@@ -1091,7 +1329,7 @@ if (fileConfig.sourceDelivery && (RUNTIME !== "opencode" || fileConfig.opencodeG
   || (opts.session && opts.session !== fileConfig.sessionId))) {
   throw Error("source_resume_cli_runtime_override_refused");
 }
-const SESSION_ID = NEW_SESSION ? "" : (
+let SESSION_ID = NEW_SESSION ? "" : (
   RUNTIME === "grok"
     ? (GROK_EXECUTION_MODE === "cli"
       ? (opts.session || fileConfig.grokCliSession || "")
@@ -1170,6 +1408,46 @@ function reloadNodeToken(): boolean {
   return true;
 }
 const NODE_DIR = configFilePath ? dirname(configFilePath) : join(process.cwd(), ".anet", "nodes", ALIAS);
+// 只暴露当前节点已配置的密钥**环境变量名**（永不传明文值），让各 runtime 里的模型知道有哪些自定义变量可直接 `$KEY` 引用。
+const currentNodeSecretKeys = (): string[] => collectSecretKeys(nodeSecretsDir || NODE_DIR);
+const currentNodeSecretKeysGuidance = (): string => formatConfiguredSecretKeysGuidance(currentNodeSecretKeys());
+const persistentSecretKeysHint = createSecretKeysHintTracker(currentNodeSecretKeys);
+let claudeHubProviderState: ClaudeHubProviderSummary | null = null;
+function refreshClaudeHubProviderState(reason: string): { state: ClaudeHubProviderSummary | null; changed: boolean } {
+  if (RUNTIME !== "claude" || fileConfig.role === "host_supervisor") {
+    return { state: null, changed: false };
+  }
+  const targetDir = nodeSecretsDir || NODE_DIR;
+  if (!targetDir) return { state: null, changed: false };
+  const prevSerialized = JSON.stringify(claudeHubProviderState);
+  let next: ClaudeHubProviderSummary | null = null;
+  try {
+    next = readClaudeHubProviderState(targetDir, { runtimeEnv: process.env });
+  } catch (e: any) {
+    console.warn(`[claude-hub-provider] readback failed (${reason}): ${e?.code || e?.message || "unknown"}`);
+    return { state: claudeHubProviderState, changed: false };
+  }
+  claudeHubProviderState = next;
+  return { state: next, changed: JSON.stringify(next) !== prevSerialized };
+}
+// 单机同名节点防双开（Layer 1）：在连 Hub / 起 runtime 之前先拿节点目录 agent-node.lock。
+// 若已有活进程持有，直接以人话报错退出，避免双进程抢同一套 inbox/SSE/session 文件导致顶号或双回。
+let instanceLock: NodeInstanceLockHandle | null = null;
+if (process.env.ANET_DISABLE_INSTANCE_LOCK !== "1") {
+  const lockRes = acquireNodeInstanceLock(NODE_DIR, {
+    alias: ALIAS,
+    nodeId: fileConfig.node_id ?? null,
+  });
+  if (!lockRes.ok) {
+    console.error(`[agent-node] ${lockRes.message}`);
+    process.exit(1);
+  }
+  instanceLock = lockRes.handle;
+  if (lockRes.reclaimedStalePid !== undefined) {
+    console.warn(`[agent-node] 已清理失效锁文件（旧 PID ${lockRes.reclaimedStalePid} 已不在运行）: ${lockRes.handle.lockPath}`);
+  }
+  process.on("exit", () => instanceLock?.release());
+}
 // #652 — the per-node state directory. A node's directory under .anet/nodes/ is not always
 // its alias (daemon-created nodes with a Chinese alias live in an ASCII `node-<hash>` dir;
 // clones too), and `anet node logs` reads `<nodes>/<dir>/logs`. When the config IS
@@ -1533,12 +1811,27 @@ const AGENT_NODE_BUILD_COMMIT: string | undefined = buildCommitOfThisInstall();
 import { applyNodeCodexHome, resolveNodeCodexHome } from "./codex-home-enforce";
 import { applyReasoningEffortToCodexHome, isReasoningEffortValue } from "./runtime/codex-reasoning-effort.js";
 import { installTeamSkills } from "./runtime/node-skills";
+import { createTeamSkillsSyncController } from "./runtime/team-skills-sync";
+import {
+  createLocalStreamBus,
+  emitAcpUpdateToBus,
+  emitClaudeMessageToBus,
+  emitCodexEventToBus,
+  emitLiveStreamEventToBus,
+  sanitizeLocalIpcAttachments,
+} from "./runtime/local-ipc-bus";
+import {
+  startLocalIpcServer,
+  type LocalIpcControlResult,
+  type LocalIpcErrorCode,
+  type LocalIpcServerHandle,
+} from "./runtime/local-ipc-server";
 import { classifyModelAuthError, copresenceTmuxSession, createCodexHealthMonitor, describeModelAuthBlock, gateStatusOnModelAuth, healthIntervalFromEnv, ModelAuthTracker, probeAppServerWs, type NodeHealthReport } from "./runtime/codex-health";
 import { probeWindowsTuiHealth, readWindowsTuiIdentity } from "./runtime/windows-tui-health";
 import { systemdSupervisionSnapshot } from "./runtime/systemd-supervision-snapshot.js";
 import { consumePlannedRestart, currentBootId, writeRestartIntent } from "./runtime/restart-intent.js";
 import { readOpenCodeV2CatalogEndpoint } from "./runtime/opencode-v2-catalog-endpoint";
-import { interruptCurrentTurn, parseControlOp } from "./runtime/control-interrupt";
+import { interruptCurrentTurn, parseControlOp, sharedServerInterruptEndpoint } from "./runtime/control-interrupt";
 import { readOpenCodeCatalog, readOpenCodeAgents, readOpenCodeSessionAgent } from "./runtime/opencode-v2-catalog";
 // #3144 —— 清单与采集时刻同进同出（纯函数在 runtime/opencode-catalog-report.ts，可单测）
 import { catalogReport, keepLastCatalog } from "./runtime/opencode-catalog-report";
@@ -1580,6 +1873,16 @@ const log = (msg: string) => _log("info", 1, msg);
 const debug = (msg: string) => _log("debug", 0, msg);
 const warn = (msg: string) => _log("warn", 2, msg);
 const error = (msg: string) => _log("error", 3, msg);
+// #5986 — SSE 断网/休眠低 CPU 秒级自愈控制器（15s 建连超时 + 可配置/自适应 3×keepalive 看门狗 +
+// 15s unref() 休眠唤醒/网卡指纹检测 + 无网静默降耗 + 心跳反推联动）。
+const sseSelfHeal = createSseSelfHealController({
+  hubUrl: COMMHUB_URL,
+  readIdleTimeoutEnv: process.env[SSE_READ_IDLE_TIMEOUT_ENV],
+  isSuperseded: () => sseSupersede.inboxSuspended,
+  log,
+  debug,
+  warn,
+});
 // #1917 ③ — say it once, here, where the logger exists. An unreadable
 // log-level value must not stop a node from starting, but it must not be
 // silent either: the operator who typed it is entitled to know it did
@@ -1662,6 +1965,20 @@ const taskTraceLog = (line: string) => {
 const agyLoginManager = RUNTIME === "antigravity" ? createAgyLoginManager() : null;
 
 // #5321 —— agy 的模型清单 / 登录状态：后台每 10 分钟探测一次，心跳只读缓存（绝不等探测）。
+/**
+ * #5332 —— 当前 claude 尝试的 AbortController（停止/打断用）。
+ * processWithClaude 每次尝试创建它并注册到 options.abortController；这里留一个句柄，
+ * 收到 control=interrupt 时 abort 当前这一次。只在 claude 运行时非 null。
+ */
+let currentClaudeAbort: AbortController | null = null;
+const userClaudeAbort = Object.assign(new Error("Claude turn was interrupted"), { name: "AbortError" });
+// #5995 — 本机 IPC `stop` 命令置 true，打断当前在飞轮次并阻止该任务内部自动重试（绝不杀 agent-node 自身）。
+let suppressActiveTurnRetries = false;
+// Only actual runtime executions enter this set, not tasks waiting on thinkQueue.
+const activeStopTurns = new Set<UserStoppedTurn>();
+// #6007 — 老版本 Hub 返回 404/405/501 时静默降级，避免后续回合重复请求或刷报错。
+let hubRemoteStageUnsupported = false;
+
 const agyCatalogCache = RUNTIME === "antigravity"
   ? (() => {
       const { createAgyCatalogCache } = require("./runtime/antigravity-acp/agy-catalog.js") as typeof import("./runtime/antigravity-acp/agy-catalog.js");
@@ -1673,14 +1990,65 @@ const agyCatalogCache = RUNTIME === "antigravity"
     })()
   : null;
 
-/** 心跳里取 agy 两格：没探测过 / 读不到 ⇒ 不报模型、登录态 unknown（不是「未登录」）。 */
-function agyCatalogSnapshotFields(): Record<string, unknown> {
-  if (!agyCatalogCache) return {};
-  const c = agyCatalogCache.current();
+// #1958 / #6022 — Antigravity ACP 实际运行模型与来源（必须声明在 agyQuotaMonitor 之前，避免启动探针 getModel() 命中 TDZ）。
+let agyEffectiveModel: string | undefined;
+let agyModelSource: "readback" | "set_model" | "argv" | "default" | undefined;
+
+// #6022 —— agy 周额度与 5 小时剩余额度监控（仅 antigravity 节点启用）：
+// 启动时异步探一次 + 每 5 分钟后台刷新（timer.unref）+ 每轮完成 30s 防抖刷新 + 登录切换成功立即刷新。
+// 注意：agyQuotaMonitor?.start() 延后至 reportStatus 声明完成后调用，确保 getModel/onUpdated 引用的所有模块级绑定均已初始化（零 TDZ）。
+let agyQuotaInitialReportReady = false;
+let agyQuotaPendingInitialPush = false;
+const agyQuotaMonitor = RUNTIME === "antigravity"
+  ? (() => {
+      const { createAgyQuotaMonitor } = require("./runtime/agy-quota.js") as typeof import("./runtime/agy-quota.js");
+      return createAgyQuotaMonitor({
+        getModel: () => agyEffectiveModel || MODEL || undefined,
+        onUpdated: () => {
+          if (agyQuotaInitialReportReady) {
+            void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+          } else {
+            agyQuotaPendingInitialPush = true;
+          }
+        },
+      });
+    })()
+  : null;
+
+/**
+ * #5332 —— 回合控制能力位。
+ * 口径：**只报实现里真的有通道的组合**，不按 runtime 名字猜。
+ *   · 当前只有 OpenCode V2 共存（opencode + v2 + copresence）同时具备 interrupt 与 steer；
+ *   · 其余 runtime 一律 false —— 客户端宁可不显示，也不给假按钮。
+ * 以后接通 codex-app-server / antigravity 时，在这里逐个打开（与实现同一个 PR）。
+ */
+function turnControlCapabilities(): { turn_interrupt_capable: boolean; turn_steer_capable: boolean } {
+  const opencodeCopresence = RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeMode === "copresence";
+  // claude（claude-agent-sdk）已有 AbortController 通道 ⇒ 只支持「停止」，**不支持插话**
+  // （SDK query() 是一次性 prompt，没有同轮再喂一句的接口；steer 要改 streaming-input，单独立卡）。
+  const claudeInterrupt = RUNTIME === "claude";
+  // codex-app-server：协议层有 turn/interrupt（codex 二进制里确认存在），可停止；插话仍只有 opencode V2 共存
+  const codexAppServerInterrupt = RUNTIME === "codex-app-server";
+  // ACP 运行时（antigravity，以及同一 runner 的 grok ACP）走 session/cancel 通知
+  // Grok 的 CLI 模式不走 ACP，没有取消通道 ⇒ 不报能力。
+  const acpInterrupt = RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp");
   return {
-    ...(c.models && c.models.length ? { agy_models: c.models } : {}),
-    agy_login_state: c.loginState,
+    turn_interrupt_capable: opencodeCopresence || claudeInterrupt || codexAppServerInterrupt || acpInterrupt,
+    turn_steer_capable: opencodeCopresence,
   };
+}
+
+/** 心跳里取 agy 字段：模型清单、登录态与周/5h 额度快照（纯读缓存，绝不阻塞心跳）。 */
+function agyCatalogSnapshotFields(): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (agyCatalogCache) {
+    const c = agyCatalogCache.current();
+    if (c.models && c.models.length) out.agy_models = c.models;
+    out.agy_login_state = c.loginState;
+  }
+  const quota = agyQuotaMonitor?.current();
+  if (quota) out.agy_quota = quota;
+  return out;
 }
 
 // CLI 等选项的可观测信号（#cli-prompt-options ②）。
@@ -1699,7 +2067,24 @@ function observeInteractivePrompt(line: string): void {
 function rulesFileDeps() {
   return {
     callCommHub, runtime: RUNTIME, workDir: process.cwd(), log, warn,
-    ...(agyLoginManager ? { agyLogin: agyLoginManager } : {}),
+    redact: (text: string) => persistenceRedactor.redactText(text).text,
+    ...(agyLoginManager ? {
+      agyLogin: agyLoginManager,
+      onAgyLoginSuccess: async () => {
+        // 切号 / 登录成功后：先递增代际号防止在途旧账号回合把旧 sessionId 写回，再清掉旧账号
+        // 绑定的 agySessionId、废弃常驻热保活子进程（#6005）、立刻并行强刷 agy models + 登录态 + 额度（#6022/#6115）并马上上报心跳快照。
+        agyLoginGeneration += 1;
+        clearAgySession("agy_login_switched");
+        await import("./runtime/antigravity-acp/runtime")
+          .then((m) => m.invalidateAgyWarmSession("agy_login_switched"))
+          .catch(() => undefined);
+        await Promise.allSettled([
+          agyCatalogCache?.forceRefresh(),
+          agyQuotaMonitor?.refreshAfterLogin(),
+        ]);
+        await reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      },
+    } : {}),
     logsTail: (raw: string | undefined) => tailNodeLogs(
       PRIVATE_LOG_DIR,
       parseLogsTailParams(raw),
@@ -1723,15 +2108,21 @@ function rulesFileDeps() {
 // resulting TimeoutError falls into the retryable catch branch below.
 const CALL_COMMHUB_TIMEOUT_MS = 30_000;
 
+let startupRegisterSignal: AbortSignal | undefined;
+
 async function callCommHub(method: string, params: Record<string, unknown>, retries = 3) {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "Accept": "application/json, text/event-stream",
   };
   if (AUTH_TOKEN) headers["Authorization"] = `Bearer ${AUTH_TOKEN}`;
+  const abortSignal = startupRegisterSignal;
 
   let lastErr: Error | undefined;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (abortSignal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     try {
       const res = await fetch(`${COMMHUB_URL}/mcp`, {
         method: "POST",
@@ -1742,13 +2133,20 @@ async function callCommHub(method: string, params: Record<string, unknown>, retr
           method: "tools/call",
           params: { name: method, arguments: params },
         }),
-        signal: AbortSignal.timeout(CALL_COMMHUB_TIMEOUT_MS),
+        ...(abortSignal && typeof AbortSignal.any === "function"
+          ? { signal: AbortSignal.any([AbortSignal.timeout(CALL_COMMHUB_TIMEOUT_MS), abortSignal]) }
+          : { signal: AbortSignal.timeout(CALL_COMMHUB_TIMEOUT_MS) }),
       });
       if (!res.ok) {
-        if (attempt < retries) {
+        // Permanent HTTP 4xx (except 408/429) must fail fast without sleeping
+        // through the 3-retry backoff window (~7s).
+        if (isPermanentHttpStatus(res.status)) {
+          throw new CommHubError(`callCommHub(${method}) HTTP ${res.status}`, { code: res.status });
+        }
+        if (attempt < retries && !abortSignal?.aborted) {
           lastErr = new Error(`HTTP ${res.status}`);
           debug(`callCommHub(${method}) HTTP ${res.status}, retrying...`);
-          await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt)));
+          await interruptibleSleep(1000 * Math.pow(2, attempt), abortSignal);
           continue;
         }
         throw new CommHubError(`callCommHub(${method}) HTTP ${res.status} after ${retries} retries`, { code: res.status });
@@ -1760,20 +2158,24 @@ async function callCommHub(method: string, params: Record<string, unknown>, retr
       if (classified.kind === "ok") return classified.payload;
       if (classified.kind === "appLevel") throw classified.error;
       // Retryable failure — backoff and try again.
-      if (attempt < retries) {
+      if (attempt < retries && !abortSignal?.aborted) {
         lastErr = classified.error;
         debug(`callCommHub(${method}) ${classified.error.message}, retrying...`);
-        await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt)));
+        await interruptibleSleep(1000 * Math.pow(2, attempt), abortSignal);
         continue;
       }
       throw classified.error;
     } catch (e: any) {
-      // App-level CommHubError is non-retryable; propagate immediately.
-      if (e instanceof CommHubError && e.appLevel) throw e;
+      // App-level CommHubError and permanent HTTP 4xx (except 408/429) are
+      // non-retryable; propagate immediately without retrying.
+      if (e instanceof CommHubError && (e.appLevel || (typeof e.code === "number" && isPermanentHttpStatus(e.code)))) {
+        throw e;
+      }
+      if (abortSignal?.aborted) throw e;
       lastErr = e;
       if (attempt < retries) {
         debug(`callCommHub(${method}) attempt ${attempt + 1} failed: ${e.message}, retrying...`);
-        await new Promise(r => setTimeout(r, 1000 * Math.pow(2, attempt)));
+        await interruptibleSleep(1000 * Math.pow(2, attempt), abortSignal);
       }
     }
   }
@@ -1815,6 +2217,54 @@ if (process.env.ANET_TEAM_RULES === "1" && NODE_ID) {
   } catch (e: any) {
     warn(`[team-rules] injection failed (${e?.message ?? e}); continuing without it`);
   }
+}
+// #5991 — Hub 全网自动同步（team_skills）：启动时拉一次 + SSE `team_skills_updated` 抖动触发。
+// 老 Hub 返回 404 时静默降级；网络不可达或异常绝不阻塞启动。
+const teamSkillsSync = createTeamSkillsSyncController({
+  hubUrl: COMMHUB_URL,
+  token: () => AUTH_TOKEN,
+  runtime: RUNTIME,
+  ctx: { workDir: process.cwd(), codexHome: NODE_CODEX_HOME },
+  log,
+  warn,
+});
+void teamSkillsSync.syncNow().catch((e: any) => {
+  warn(`[team-skills] startup sync failed (${e?.message ?? e}); continuing without it`);
+});
+// #5995 — 本机私有 IPC v1（macOS/Linux 0600 Unix socket + 0600 随机 token；Windows fail-closed）。
+// 完全不依赖 Hub SSE 连接状态：即使公网断连，本机实时过程流与停止/打断控制仍可用。
+const localStreamBus = createLocalStreamBus({
+  getKnownSecrets: () => [AUTH_TOKEN],
+  env: process.env,
+});
+let localIpcServer: LocalIpcServerHandle | null = null;
+if (NODE_ID && (nodeSecretsDir || NODE_DIR) && fileConfig.role !== "host_supervisor") {
+  void startLocalIpcServer({
+    nodeId: NODE_ID,
+    networkId: NETWORK_ID || null,
+    hubUrl: COMMHUB_URL,
+    runtime: RUNTIME,
+    nodeDir: nodeSecretsDir || NODE_DIR,
+    bus: localStreamBus,
+    capabilities: () => {
+      const caps = turnControlCapabilities();
+      return {
+        interrupt: caps.turn_interrupt_capable,
+        stop: caps.turn_interrupt_capable,
+        steer: caps.turn_steer_capable,
+        localAttachments: true,
+      };
+    },
+    onControl: ({ mode }) => executeLocalControl(mode),
+    log,
+    warn,
+  })
+    .then((handle) => {
+      localIpcServer = handle;
+    })
+    .catch((e: any) => {
+      warn(`[local-ipc] startup skipped (${e?.message ?? e}); desktop falls back to Hub`);
+    });
 }
 function adoptionDeps() {
   return { callCommHub, workDir: process.cwd(), home: process.env.HOME || "", hubUrl: COMMHUB_URL,
@@ -1870,6 +2320,20 @@ function liveAlias(): Promise<string> {
 // in processWithGrok.
 let _serverSupportsFromNodeId: boolean | null = null;
 let _probeInFlight: Promise<boolean> | null = null;
+const hubSenderIsNodeOwnerProber = createHubSenderIsNodeOwnerProber({
+  hubUrl: COMMHUB_URL,
+  onProbe: (supported, err) => {
+    if (err) {
+      debug(`[probe] /health task_sender_is_node_owner probe failed (${err instanceof Error ? err.message : String(err)}); fail-closed`);
+    } else {
+      debug(`[probe] commhub /health capability task_sender_is_node_owner=${supported ? "supported" : "NOT supported (fail-closed)"}`);
+    }
+  },
+});
+
+async function probeHubSupportsSenderIsNodeOwner(): Promise<boolean> {
+  return hubSenderIsNodeOwnerProber.probe();
+}
 
 async function probeServerSupportsFromNodeId(): Promise<boolean> {
   if (_serverSupportsFromNodeId !== null) return _serverSupportsFromNodeId;
@@ -1884,7 +2348,8 @@ async function probeServerSupportsFromNodeId(): Promise<boolean> {
           _serverSupportsFromNodeId = false;
           return false;
         }
-        const body = (await res.json()) as { version?: string };
+        const body = (await res.json()) as { version?: string; capabilities?: unknown };
+        hubSenderIsNodeOwnerProber.observeHealthBody(body);
         const supported = compareCommhubVersion(body.version, "0.8.6-preview.0") >= 0;
         _serverSupportsFromNodeId = supported;
         debug(`[probe] commhub /health version=${body.version ?? "?"} → from_node_id ${supported ? "supported" : "NOT supported, will use from_name fallback"}`);
@@ -1965,11 +2430,14 @@ if (NODE_ID) {
 // instead of requiring a node restart.
 const register = async () => {
   const alias = await liveAlias();
-  const activeSessionId = RUNTIME === "grok"
-    ? grokSessionId
-    : RUNTIME === "opencode"
-      ? opencodeSessionId
-      : SESSION_ID || undefined;
+  const activeSessionId = resolveReportedSessionId({
+    phase: "register",
+    runtime: RUNTIME,
+    grokSessionId,
+    opencodeSessionId,
+    agySessionId,
+    fallbackSessionId: SESSION_ID,
+  });
   const payload = {
     resume_id: RESUME_ID, alias, status: "idle",
     server: osHostname(), hostname: osHostname(),
@@ -1991,9 +2459,9 @@ const register = async () => {
     // #667 — "" only on this startup report. Later idle reports omit task,
     // so the last description stays. A mismatch still sends the warning.
     task: projectDirTask("idle") ?? "",
-    // #1958 — grok: prefer the agent's readback once a turn has run.
+    // #1958 — grok / antigravity: prefer the agent's readback once a turn has run.
     // OpenCode V2: prefer the TUI-selected session model once polled.
-    model: (RUNTIME === "grok" ? grokEffectiveModel : RUNTIME === "opencode" ? opencodeEffectiveModel : undefined) || MODEL || undefined,
+    model: (RUNTIME === "grok" ? grokEffectiveModel : RUNTIME === "opencode" ? opencodeEffectiveModel : RUNTIME === "antigravity" ? agyEffectiveModel : undefined) || MODEL || undefined,
     network_id: NETWORK_ID || undefined,
     host: getHostTelemetry(),
     process_telemetry: getProcessTelemetry(),
@@ -2013,8 +2481,9 @@ const register = async () => {
     // #448 —— 分层健康;旧 Hub 静默丢弃该键。#594 —— 含 codex_login(若有)。
     ...(reportedNodeHealth() ? { health: reportedNodeHealth() } : {}),
   };
-  // 🔴 启动注册是 `await register()`（本文件底部、顶层、**无 catch**），所以这里
-  //    抛出什么都会让整个进程退出。#1225 实测到的那次就是这样：hub 的
+  // 🔴 启动注册经由 `registerWithStartupRetry`（见 register-resilience.ts）：
+  //    瞬时网络/代理/5xx/429 错误会指数退避重试，但永久性鉴权(401/403)或必需字段
+  //    -32602 契约错误仍然立刻抛出让进程快速失败。#1225 实测到的那次就是：hub 的
   //    `host.ip` 少了 `.nullable()`，一台没有非回环 IPv4 的机器上节点直接起不来。
   //    hub 与 agent-node 分开发版，谁先升都可能出现遥测字段形状对不上 ——
   //    一个纯展示用的字段不该有能力让节点起不来。
@@ -2035,8 +2504,15 @@ const register = async () => {
   if (typeof result?.alias === "string" && result.alias) {
     aliasResolver.set(result.alias);
   }
+  reconnectRegister.noteRegisterSucceeded();
   return result;
 };
+const reconnectRegister = createReconnectRegisterController({
+  register: () => register(),
+  log,
+  warn,
+  redact: (text) => persistenceRedactor.redactText(text).text,
+});
 // #672 — sticky for this process. Idle reports publish the sentence.
 // In-flight reports must not: sessions.task is the running description.
 let claudeLoginDead = false;
@@ -2129,6 +2605,13 @@ function reportTokenUsage(model: string | undefined, input: number | undefined, 
       ? { cache_read_tokens: Math.round(opts.cacheReadTokens) } : {}),
   }).catch((e: any) => debug(`[token-usage] report failed: ${e?.message || e}`));
 }
+// #5867: Single source of truth for whether this node talks to an external/shared
+// long-lived runtime server (shared OpenCode / borrowed V1 / external Codex app-server)
+// whose process env is outside agent-node's vault-grant lifecycle.
+const isExternalSecretServer = (): boolean =>
+  (RUNTIME === "opencode" && Boolean(fileConfig.opencodeSharedServerUrl || (fileConfig as any).opencodeBorrowedV1))
+  || (RUNTIME === "codex-app-server" && Boolean((fileConfig as { codexAppServerUrl?: string }).codexAppServerUrl || process.env.ANET_CODEX_APP_SERVER_URL));
+
 const reportStatus = async (rawStatus: string, rawTask?: string) => {
   // #667 — idle with nothing running writes the warning, or omits task.
   // Register, not this path, sends "" once to clear a leftover warning.
@@ -2146,18 +2629,44 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     : { status: rawStatus, task: hintedTask };
   // #672 — caller text and in-flight reports keep sessions.task. The hint
   // is published only once the task is no longer running (idle, no caller text).
-  const { status, task } = claudeAuthStatusReport({
+  const { status, task: baseTask } = claudeAuthStatusReport({
     status: gated.status,
     task: gated.task,
     callerTask: rawTask,
     inFlight: getInFlightCount(),
     loginDead: claudeLoginDead,
   });
-  const activeSessionId = RUNTIME === "grok"
-    ? grokSessionId
-    : RUNTIME === "claude"
-      ? claudeSessionId
-      : SESSION_ID || undefined;
+  const activeMissingSecretKeys = [...missingRespawnSecretKeys].filter((k) => !process.env[k]).sort();
+  const missingSecretKeyReasons: Record<string, "revoked" | "never_set"> = {};
+  for (const k of activeMissingSecretKeys) {
+    missingSecretKeyReasons[k] = knownRevokedSecretKeys.has(k) ? "revoked" : "never_set";
+  }
+  const hasRevokedMissingKey = activeMissingSecretKeys.some((k) => missingSecretKeyReasons[k] === "revoked");
+  const hasNeverSetMissingKey = activeMissingSecretKeys.some((k) => missingSecretKeyReasons[k] === "never_set");
+  const unavailableModels = unavailableModelsForSkippedProviders(opencodeSkippedProviders, opencodeEffectiveModel || MODEL);
+  // #5867: Keep exact missing secret key names OUT of sessions.task (visible to normal members/viewers);
+  // surface a key-name-free status message here and publish exact names only in admin-gated config_snapshot.
+  const task = !baseTask && status === "idle" && getInFlightCount() === 0
+    ? (activeMissingSecretKeys.length > 0 || unavailableModels.length > 0
+      ? (unavailableModels.length > 0
+        ? (hasRevokedMissingKey && !hasNeverSetMissingKey
+          ? `密钥已被吊销，模型 ${unavailableModels.join("、")} 暂不可用（请联系管理员重新授权）`
+          : `缺少运行所需密钥，模型 ${unavailableModels.join("、")} 暂不可用（请联系管理员重新授权）`)
+        : (hasNeverSetMissingKey && !hasRevokedMissingKey
+          ? "缺少从未配置过的运行密钥（请检查节点配置或联系管理员授权）"
+          : (hasRevokedMissingKey && !hasNeverSetMissingKey
+            ? "运行所需密钥已被吊销（请联系管理员重新授权）"
+            : "缺少运行所需密钥（含已吊销与未配置项，请联系管理员处理）")))
+      : (respawnScopedReadError ? "密钥存储读取失败（节点保持在线等待恢复）" : baseTask))
+    : baseTask;
+  const activeSessionId = resolveReportedSessionId({
+    phase: "report_status",
+    runtime: RUNTIME,
+    grokSessionId,
+    claudeSessionId,
+    agySessionId,
+    fallbackSessionId: SESSION_ID,
+  });
   // #2293 —— 只在 opencode v2 且本进程记过 loopback 端点时才真的去读(见该函数注释)。
   // await 是有意的:读失败/超时返回 undefined,心跳照发。
   // 同一份端点文件也给出「这台机器的 OpenCode Server 在哪」——PR #1092 的
@@ -2176,7 +2685,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     ? opencodeCopresenceSession : undefined;
   const variantReadback = variantSession?.variantConfigReadback
     ? await variantSession.variantConfigReadback().catch(() => undefined) : undefined;
-  return callCommHub("report_status", {
+  const reportResult = await callCommHub("report_status", {
     resume_id: RESUME_ID, alias, status: resolveReportedStatus(status), task,
     // #1510 —— 每次上报都重新报一次 transport(Hub 侧「每份 report 重新测一次」的要求)。
     // 我是怎么连到 Hub 的(loopback / https / plain)：Hub 的传输闸门靠这一格判
@@ -2241,8 +2750,10 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
     // schema already accepts `model`; on a hub that ignores it nothing breaks.
     // OpenCode V2 reports the TUI session model the same way. config_snapshot.model
     // stays the configured value, so a dashboard model edit is not false-finalized.
-    ...((RUNTIME === "grok" && grokEffectiveModel) || (RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeEffectiveModel)
-      ? { model: RUNTIME === "grok" ? grokEffectiveModel : opencodeEffectiveModel }
+    ...((RUNTIME === "grok" && grokEffectiveModel)
+      || (RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeEffectiveModel)
+      || (RUNTIME === "antigravity" && (agyEffectiveModel || MODEL))
+      ? { model: RUNTIME === "grok" ? grokEffectiveModel : RUNTIME === "opencode" ? opencodeEffectiveModel : (agyEffectiveModel || MODEL) }
       : {}),
     // #448 —— 分层健康(codex-app-server);旧 Hub 静默丢弃该键,不会拒整份上报。
     // #594 —— 上报用 reportedNodeHealth()(多带 codex_login);上面的 model_auth 闸门仍只看监视器那份。
@@ -2256,10 +2767,49 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       ...(fileConfig.role === 'host_supervisor' ? { scoped_secrets_capable: true } : {}),
       // 2026-11-20 — agy 登录通道（设计稿 handoff/agy-login-channel-design.md）。
       // 只在 antigravity 节点上报；老 daemon 没这个键 → 客户端回退「复制命令」。
-      ...(RUNTIME === "antigravity" ? { agy_login_capable: true } : {}),
+      // 同时上报 agy_hot_model_capable: true，供 Hub / App 识别纯改模型支持无重启热切。
+      ...(RUNTIME === "antigravity" ? { agy_login_capable: true, agy_hot_model_capable: true as const } : {}),
+      // #5332 —— 回合控制能力位：客户端据此决定显不显示「停止 / 打断并发送 / 插话」。
+      // 只有真有通道的 runtime 才是 true；旧 Hub 会丢这两个键（客户端走白名单兜底）。
+      ...turnControlCapabilities(),
+      // #6012 (P0 #2) — 声明本节点支持受控本机附件直读与 local_rel_path，前向兼容新 Hub（旧 Hub 静默忽略，不拒上报）。
+      local_attachments_capable: true,
       // #5321 —— 模型清单 + 登录状态（只读缓存，来源是后台 `agy models` 探测）
       ...(RUNTIME === "antigravity" ? agyCatalogSnapshotFields() : {}),
-      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? { node_secrets_capable: true } : {}),
+      ...(nodeSecretsDir && fileConfig.node_id && fileConfig.network_id ? (() => {
+        const externalSecretServer = isExternalSecretServer();
+        const opencodeDeliverableKeys = RUNTIME === "opencode" && !externalSecretServer
+          ? collectOpenCodeDeliverableSecretKeys({
+              generation: OPENCODE_GENERATION === "v2" ? "v2" : "v1",
+              workDir: NODE_DIR,
+              configEnv: fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env : null,
+            })
+          : undefined;
+        return {
+          node_secrets_capable: true,
+          ...(!externalSecretServer ? { secret_grants_capable: true } : {}),
+          ...(opencodeDeliverableKeys !== undefined ? { secret_grants_deliverable_keys: opencodeDeliverableKeys } : {}),
+          ...(LAUNCHER_SECRET_HANDSHAKE.launcherSecretsDelegated
+            ? { launcher_secrets_delegated: true }
+            : {}),
+          ...(externalSecretServer ? { external_secret_server: true } : {}),
+          ...(activeMissingSecretKeys.length > 0 ? {
+            missing_secret_keys: activeMissingSecretKeys,
+            missing_secret_key_reasons: missingSecretKeyReasons,
+          } : {}),
+          ...(unavailableModels.length > 0 ? { unavailable_models: unavailableModels } : {}),
+          ...(respawnScopedReadError ? { respawn_secret_read_error: respawnScopedReadError } : {}),
+          ...(vaultSyncBootState ? { vault_sync_boot_state: vaultSyncBootState } : {}),
+          ...(() => {
+            const targetDir = nodeSecretsDir || NODE_DIR;
+            const liveOrphans = countLiveOrphanManagedChildren(targetDir, undefined, undefined, undefined, {
+              scanProcForLegacyAttach: shouldScanProcForLegacyAttach(targetDir),
+            });
+            return liveOrphans > 0 ? { live_orphan_children: liveOrphans } : {};
+          })(),
+        };
+      })() : {}),
+      ...(secretsHotCapable() ? { secrets_hot_capable: true } : {}),
       ...(variantReadback && variantSession?.isRunning ? { opencode_variant_config_capable: true } : {}),
       // Agent (Build) hot switch: advertised only when this process actually has
       // the bound-session writer, so the hub can fail closed for everything else.
@@ -2286,6 +2836,7 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // snapshot.model (still the configured value) field-by-field, so extra
       // keys are safe and older hubs drop them (non-strict object).
       ...(RUNTIME === "grok" && grokEffectiveModel ? { model_effective: grokEffectiveModel, model_source: grokModelSource } : {}),
+      ...(RUNTIME === "antigravity" && agyEffectiveModel ? { model_effective: agyEffectiveModel, model_source: agyModelSource } : {}),
       // #2293 —— 节点自报的 OpenCode V2 模型清单与 loopback 端点。
       // 🔴 必须在 **config_snapshot 里面**：report_status 的顶层 schema 不认这两个键，
       //    放在顶层会被**静默丢弃**（.159 首版就这样白跑过一次，2026-10-25 用独立验证节点发现）。
@@ -2308,9 +2859,23 @@ const reportStatus = async (rawStatus: string, rawTask?: string) => {
       // #4150-Build — the agent this node's bound session currently uses.
       ...(reportedAgentCurrent ? { opencode_agent_current: reportedAgentCurrent.agent } : {}),
       ...(catalogEndpoint ? { opencode_server: catalogEndpoint.url } : {}),
+      // #6047 — OpenCode V2 轻量会话用量与上下文占用快照（纯计数缓存，绝不阻塞心跳）。
+      ...(RUNTIME === "opencode" && OPENCODE_GENERATION === "v2" && opencodeUsageHeartbeatSnapshot
+        ? { opencode_usage: opencodeUsageHeartbeatSnapshot }
+        : {}),
+      // #6099 — claude-agent-sdk 全局 Hub Provider 脱敏绑定快照（零明文密钥）。
+      ...(RUNTIME === "claude" && claudeHubProviderState
+        ? { claude_hub_provider: claudeHubProviderState }
+        : {}),
     },
   });
+  // #5986 — 心跳成功证明 Hub 可达：若 SSE 正处于断连退避态，立即唤醒重连。
+  if (rawStatus !== "offline") sseSelfHeal.onHeartbeatSuccess();
+  return reportResult;
 };
+// #6022 — 在 reportStatus、lastReportedStatus、MODEL、agyEffectiveModel 等全部模块级绑定完成初始化后，
+// 再启动首次非阻塞探针与 5 分钟后台轮询，杜绝任何启动期 TDZ。
+agyQuotaMonitor?.start();
 // #672 — flip the dot now, without a task string. The sentence is written
 // by the idle report after this turn, when nothing is in flight.
 function markClaudeLoginDead(): void {
@@ -2329,7 +2894,19 @@ const getInbox = async () => {
 };
 const ackMessage = async (id: string) => {
   const alias = await liveAlias();
-  return callCommHub("ack_inbox", { alias, message_id: id });
+  try {
+    return await callCommHub("ack_inbox", { alias, message_id: id });
+  } catch (e: any) {
+    // The row may already be gone because another consumer acknowledged it
+    // first (typically the model calling the Hub's own `ack_inbox` MCP tool
+    // inside its turn). That is the desired end state, not a transport
+    // failure: rethrowing here fails the whole drainInboxBatch() pass and
+    // parks the lane in a retry loop, which stalled delivery of later
+    // messages for hours (2026-11-23 incident).
+    if (!isBenignAckRejection(e)) throw e;
+    debug(`ack_inbox ${String(id).slice(0, 8)}: already acknowledged (benign)`);
+    return { ok: true, already_acked: true };
+  }
 };
 
 // #168 RC-B1 + RC-B2 + RC-C fix: structured sendReply.
@@ -2339,27 +2916,45 @@ const ackMessage = async (id: string) => {
 // "we need to escalate to the retry-queue" — the prior fire-and-forget
 // shape resolved to undefined in both cases and silently lost reply
 // failures (see #168 paste from designer-poster incident 2026-05-21).
-/** 回复前把本机文件链接上传到 hub(multipart /api/upload,节点 token);根目录 = 节点 cwd + 家目录。任何异常都不阻断回复。 */
-async function prepareReplyAttachments(text: string): Promise<{ text: string; attachments: Array<{ type: "file"; file_id: string; name: string; mime: string; size: number }>; uploaded: number; failed: number }> {
+/** 回复前把本机文件链接上传(优先外部存储直传,未配置时回落 Hub /api/upload);根目录 = 节点 cwd + 家目录。项目内文件自动附带规范化 POSIX `local_rel_path`（含 >12MB / local_only 直传）。任何异常都不阻断回复。 */
+async function prepareReplyAttachments(
+  text: string,
+  localFileMode?: LocalFileMode,
+): Promise<{ text: string; attachments: ReplyAttachment[]; uploaded: number; localOnly: number; failed: number }> {
   try {
+    const { probeHubStorageUploadLimit, uploadBufferViaStorageRelay } = await import("./runtime/direct-storage");
+    const maxBytes = AUTH_TOKEN
+      ? await probeHubStorageUploadLimit({ hubUrl: COMMHUB_URL, authToken: AUTH_TOKEN })
+      : undefined;
     return await attachLocalFileLinks(text, {
       roots: [process.cwd(), homedir()],
+      projectDir: process.cwd(),
+      nodeId: NODE_ID || undefined,
+      localFileMode: localFileMode ?? resolveLocalFileMode(undefined),
+      maxBytes,
       upload: async (f) => {
         const { readFileSync } = await import("node:fs");
-        const body = new FormData();
-        body.append("file", new Blob([readFileSync(f.realPath)], { type: f.mime }), f.name);
-        const res = await fetch(`${COMMHUB_URL}/api/upload`, { method: "POST", headers: AUTH_TOKEN ? { Authorization: `Bearer ${AUTH_TOKEN}` } : {}, body, signal: AbortSignal.timeout(60_000) });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const j: any = await res.json();
-        if (!j?.file_id) throw new Error("no file_id in upload response");
-        return { file_id: String(j.file_id), name: f.name, mime: f.mime, size: f.size };
+        const bytes = new Uint8Array(readFileSync(f.realPath));
+        const uploaded = await uploadBufferViaStorageRelay({
+          hubUrl: COMMHUB_URL,
+          authToken: AUTH_TOKEN,
+          bytes,
+          name: f.name,
+          mime: f.mime,
+          timeoutMs: 120_000,
+        });
+        if (!uploaded.ok) throw new Error(uploaded.message || uploaded.error);
+        return { file_id: uploaded.file_id, name: f.name, mime: f.mime, size: f.size };
       },
     });
   } catch (e: any) {
     warn(`[reply-files] skipped: ${e?.message ?? e}`);
-    return { text, attachments: [], uploaded: 0, failed: 0 };
+    return { text, attachments: [], uploaded: 0, localOnly: 0, failed: 0 };
   }
 }
+
+/** #6012 — Per-task local file mode (from task.meta.local_file_mode) without changing sendReply/deliverReplyReliably call-site contracts. */
+const taskLocalFileModeByTaskId = new Map<string, LocalFileMode>();
 
 async function sendReply(
   target: string,
@@ -2374,10 +2969,47 @@ async function sendReply(
 
   // 2026-09-14 —— 回复里指向本机文件的链接自动上传成附件(见 runtime/reply-file-links.ts 顶部的真机案例)。
   // 有附件时只能走 send_reply(send_peer_reply 没有 attachments 字段)。
-  const prepared = await prepareReplyAttachments(message);
+  const effectiveLocalFileMode = (taskId ? taskLocalFileModeByTaskId.get(taskId) : undefined) ?? resolveLocalFileMode(undefined);
+  const prepared = await prepareReplyAttachments(message, effectiveLocalFileMode);
   message = prepared.text;
   const attachments = prepared.attachments;
-  if (prepared.uploaded || prepared.failed) log(`[reply-files] uploaded=${prepared.uploaded} failed=${prepared.failed}`);
+  if (prepared.uploaded || prepared.localOnly || prepared.failed) {
+    log(`[reply-files] uploaded=${prepared.uploaded} local_only=${prepared.localOnly} failed=${prepared.failed}`);
+  }
+
+  const sendViaLegacyCompatibleReply = async (): Promise<any> => {
+    try {
+      return await callCommHub("send_reply", {
+        alias: target,
+        text: message,
+        from_session: fromAlias,
+        ...(taskId ? { in_reply_to: taskId } : {}),
+        status: failed ? "failed" : "replied",
+        ...(attachments.length ? { attachments } : {}),
+      });
+    } catch (e: any) {
+      // #6012 — Old Hub (.319) validateAttachments requires `file_id` on every attachment.
+      // When replying with `local_only` items (no `file_id`), gracefully retry once with
+      // only Hub-backed attachments so old Hub never drops the reply; text already carries
+      // the sanitized relative path reference and Local IPC still receives full metadata.
+      const hasFileIdLessLocalOnly = attachments.some((a) => a.local_only && !a.file_id);
+      const isBadAttachments =
+        e instanceof CommHubError
+        && e.appLevel
+        && /bad_attachments|file_id is invalid/i.test(String(e.message || ""));
+      if (!hasFileIdLessLocalOnly || !isBadAttachments) throw e;
+      const hubBacked = attachments.filter((a) => typeof a.file_id === "string" && a.file_id.length > 0);
+      warn(`[reply-files] Hub rejected local_only attachment metadata (legacy Hub compat); retrying with ${hubBacked.length} Hub-backed attachment(s)`);
+      return await callCommHub("send_reply", {
+        alias: target,
+        text: message,
+        from_session: fromAlias,
+        ...(taskId ? { in_reply_to: taskId } : {}),
+        status: failed ? "failed" : "replied",
+        ...(hubBacked.length ? { attachments: hubBacked } : {}),
+      });
+    }
+  };
 
   const result = taskId && attachments.length === 0
     ? await sendPeerReplyCompatible({ target, text: message, taskId, failed, fromAlias }, {
@@ -2396,20 +3028,39 @@ async function sendReply(
         status: args.failed ? "failed" : "replied",
       }),
     }, peerReplyCapabilityCache)
-    : { route: "atomic" as const, payload: await callCommHub("send_reply", {
-      alias: target,
-      text: message,
-      from_session: fromAlias,
-      ...(taskId ? { in_reply_to: taskId } : {}),
-      status: failed ? "failed" : "replied",
-      ...(attachments.length ? { attachments } : {}),
-    }) };
+    : { route: "atomic" as const, payload: await sendViaLegacyCompatibleReply() };
   // callCommHub now throws on every failure shape (transport, JSON-RPC
   // error envelope, MCP isError, app-level ok:false). Reaching here means
   // the server accepted the reply. Surface the message id so the caller
   // can log it for traceability.
   const payload = result.payload;
-  return { delivered: true, reply_id: payload?.message_id ?? payload?.task_id, payload };
+  const replyId = payload?.message_id ?? payload?.task_id;
+  // #6012 (P0 #3) — Persist controlled local reply attachment index (`<project_dir>/.anet/local-attachments/reply-index.json`)
+  // so Windows & macOS/Linux desktop clients can render/open/reveal local reply attachments even on Hub .319 and after refresh.
+  if (taskId && NODE_ID && attachments.some((a) => a.local_rel_path && a.local_node_id === NODE_ID)) {
+    const idxRes = recordLocalReplyAttachmentsIndex({
+      projectDir: process.cwd(),
+      nodeId: NODE_ID,
+      taskId,
+      attachments,
+    });
+    if (!idxRes.ok) {
+      warn(`[reply-files] local reply-index write skipped (${idxRes.reason})`);
+    }
+  }
+
+  // #6012 — Broadcast task_completed over Local IPC preserving local_rel_path / local_only / local_node_id.
+  const ipcAttachments = sanitizeLocalIpcAttachments(attachments as unknown as Array<Record<string, unknown>>);
+  localStreamBus.emit(
+    "task_completed",
+    {
+      status: failed ? "failed" : "replied",
+      ...(typeof replyId === "string" && replyId ? { reply_id: replyId } : {}),
+      ...(ipcAttachments.length ? { attachments: ipcAttachments } : {}),
+    },
+    taskId ?? null,
+  );
+  return { delivered: true, reply_id: replyId, payload };
 }
 
 // #168 RC-B1 retry-queue. When sendReply fails after retries we DO NOT
@@ -2803,7 +3454,7 @@ function buildCodexWakeDeps(): CodexWakeDeps {
     guardResume: codexSdkResumeRefusal,
     newCodex: async () => {
       const sdkMod = await loadCodexSdkModule();
-      return createCodex(sdkMod.Codex, CODEX_CONFIG, getCodexBinResolution());
+      return createCodex(sdkMod.Codex, CODEX_CONFIG, getCodexBinResolution(), buildLiveOwnedChildEnv());
     },
     // #534 — same builder as the normal-task start/resume and retry paths, so
     // a wake honours the operator's sandbox/approval flags and model.
@@ -2907,11 +3558,14 @@ let grokSessionId: string | undefined = RUNTIME === "grok" ? (SESSION_ID || unde
 // 上下文」在运行期间成立，只是重启后重新开始。agySession 仍然写回 config，只用于
 // 观测/排查，不再作为 resume 源。
 let agySessionId: string | undefined = undefined;
+// 每次 agy acp --login 切号成功后递增：防止登录完成时仍在途的旧账号回合通过 onSession 把旧 sessionId 写回。
+let agyLoginGeneration = 0;
 // #1958 — model the ACP session actually ran with (readback from the agent),
 // and where that knowledge came from. Reported to the hub as `model` so the
 // dashboard shows the running model rather than the configured one.
 let grokEffectiveModel: string | undefined;
 let grokModelSource: "readback" | "set_model" | "argv" | "default" | undefined;
+// agyEffectiveModel / agyModelSource hoisted above agyQuotaMonitor (#6022) to avoid startup probe TDZ.
 // OpenCode V2 TUI selection. Display only: never written back into config.json.
 let opencodeEffectiveModel: string | undefined;
 // RFC-029 PR② — opencode-cli session state.
@@ -2997,27 +3651,49 @@ const sessionControlBridge = sessionControlPin
     identity: sessionControlPin,
   }) : null;
 const OPENCODE_MODEL_POLL_MS = 30_000;
-// #3952 —— opencode 的会话用量是**累计值**，只能报增量。
+const OPENCODE_USAGE_HEARTBEAT_THROTTLE_MS = 60_000;
+// #3952 / #6047 —— opencode 的会话用量是**累计值**，只能报增量。
 // 实测（通信欧）：tokens.input 39.7M / output 13.4M / cache.read 15.3B，cost $523.98。
 // 每轮直接上报 = 把历史总量重复几十次；混算 cache 会让「谁用得多」变成「谁用得久」（289 倍）。
 // 重启后 last 从 0 开始 ⇒ 第一轮只**对齐**不报（宁可少记一段，也不重复记历史）。
-let opencodeUsageBaseline: { input: number; output: number; cacheRead: number } | null = null;
-function reportOpencodeUsageDelta(tokens: { input?: number; output?: number; cache?: { read?: number } } | undefined): void {
+let opencodeUsageBaseline: { input: number; output: number; cacheRead: number; costUsd: number | null } | null = null;
+let opencodeUsageHeartbeatSnapshot: OpenCodeUsageHeartbeatSnapshot | null = null;
+let opencodeUsageDirtyForHeartbeat = false;
+let lastOpencodeUsageHeartbeatPushAt = 0;
+function reportOpencodeUsageDelta(tokens: OpenCodeV2UsageSnapshot | undefined): void {
   if (!tokens) return;
+  const nextHeartbeat = toOpenCodeUsageHeartbeatSnapshot(tokens);
+  if (nextHeartbeat) {
+    if (opencodeUsageCountersChanged(opencodeUsageHeartbeatSnapshot, nextHeartbeat)) {
+      opencodeUsageDirtyForHeartbeat = true;
+    }
+    opencodeUsageHeartbeatSnapshot = nextHeartbeat;
+  }
+  const costUsd = typeof tokens.costUsd === "number" && Number.isFinite(tokens.costUsd) && tokens.costUsd >= 0
+    ? Math.round(tokens.costUsd * 1e6) / 1e6
+    : null;
   const cur = {
     input: Math.max(0, Math.round(tokens.input ?? 0)),
     output: Math.max(0, Math.round(tokens.output ?? 0)),
     cacheRead: Math.max(0, Math.round(tokens.cache?.read ?? 0)),
+    costUsd,
   };
   if (!opencodeUsageBaseline) { opencodeUsageBaseline = cur; return; }   // 首轮对齐，不报
   const dIn = cur.input - opencodeUsageBaseline.input;
   const dOut = cur.output - opencodeUsageBaseline.output;
   const dCache = cur.cacheRead - opencodeUsageBaseline.cacheRead;
+  const prevCost = opencodeUsageBaseline.costUsd;
+  const dCost = costUsd !== null && prevCost !== null
+    ? Math.round((costUsd - prevCost) * 1e6) / 1e6
+    : undefined;
   opencodeUsageBaseline = cur;
   // 计数器只会增；变小说明会话换了/被重置 ⇒ 重新对齐，不报负数。
-  if (dIn < 0 || dOut < 0 || dCache < 0) return;
-  if (dIn === 0 && dOut === 0 && dCache === 0) return;
-  reportTokenUsage(MODEL, dIn, dOut, { cacheReadTokens: dCache });
+  if (dIn < 0 || dOut < 0 || dCache < 0 || (dCost !== undefined && dCost < 0)) return;
+  if (dIn === 0 && dOut === 0 && dCache === 0 && !(dCost !== undefined && dCost > 0)) return;
+  reportTokenUsage(opencodeEffectiveModel || MODEL, dIn, dOut, {
+    cacheReadTokens: dCache,
+    ...(dCost !== undefined && dCost > 0 ? { costUsd: dCost } : {}),
+  });
 }
 
 let opencodeModelPollInFlight = false;
@@ -3028,28 +3704,42 @@ async function pollOpencodeSessionModel(): Promise<void> {
   if (!session?.isRunning || !session.selectedModel) return;
   opencodeModelPollInFlight = true;
   try {
-    // #3952 —— 同一个轮询里顺带读会话用量（累计值 → 增量）。
+    // #3952 / #6047 —— 同一个轮询里顺带读会话用量（累计值 → 增量 + 轻量心跳快照）。
     try {
       const rawSession = await session.usageSnapshot?.();
       if (rawSession) reportOpencodeUsageDelta(rawSession);
     } catch { /* 用量拿不到不影响模型轮询 */ }
     const next = await session.selectedModel();
-    if (!next || next === opencodeEffectiveModel) return;
-    const previous = opencodeEffectiveModel;
-    opencodeEffectiveModel = next;
-    log(`[opencode] session model=${next}${MODEL && next !== MODEL ? ` configured=${MODEL}` : ""}${previous ? ` was=${previous}` : ""}`);
-    // #3418 —— 会话漂出配置了：把「上次一致」的 marker 清空，下一次启动强制对账。
-    // 不清空的话，marker 会一直是那句谎话（配置==marker ⇒ 判据认为一致 ⇒ 永远不修）。
-    if (MODEL && next !== MODEL && configFilePath) {
-      try {
-        if (armModelReconcile(configFilePath)) {
-          warn(`[opencode] session model ${next} differs from configured ${MODEL}; armed reconcile-on-next-start (marker cleared)`);
+    const modelChanged = Boolean(next && next !== opencodeEffectiveModel);
+    if (modelChanged && next) {
+      const previous = opencodeEffectiveModel;
+      opencodeEffectiveModel = next;
+      log(`[opencode] session model=${next}${MODEL && next !== MODEL ? ` configured=${MODEL}` : ""}${previous ? ` was=${previous}` : ""}`);
+      // #3418 —— 会话漂出配置了：把「上次一致」的 marker 清空，下一次启动强制对账。
+      // 不清空的话，marker 会一直是那句谎话（配置==marker ⇒ 判据认为一致 ⇒ 永远不修）。
+      if (MODEL && next !== MODEL && configFilePath) {
+        try {
+          if (armModelReconcile(configFilePath)) {
+            warn(`[opencode] session model ${next} differs from configured ${MODEL}; armed reconcile-on-next-start (marker cleared)`);
+          }
+        } catch (e: any) {
+          debug(`[opencode] arm model reconcile failed: ${e?.message || e}`);
         }
-      } catch (e: any) {
-        debug(`[opencode] arm model reconcile failed: ${e?.message || e}`);
       }
+      opencodeUsageDirtyForHeartbeat = false;
+      lastOpencodeUsageHeartbeatPushAt = Date.now();
+      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      return;
     }
-    void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+    if (
+      opencodeUsageDirtyForHeartbeat
+      && opencodeUsageHeartbeatSnapshot
+      && (lastOpencodeUsageHeartbeatPushAt === 0 || Date.now() - lastOpencodeUsageHeartbeatPushAt >= OPENCODE_USAGE_HEARTBEAT_THROTTLE_MS)
+    ) {
+      opencodeUsageDirtyForHeartbeat = false;
+      lastOpencodeUsageHeartbeatPushAt = Date.now();
+      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+    }
   } catch (error: any) {
     debug(`[opencode] session model poll failed: ${error?.message || error}`);
   } finally {
@@ -3087,6 +3777,32 @@ if (rawCodexPending !== undefined) {
 const codexAppServerSessionManager = createCodexSessionManager<
   import("./runtime/codex-app-server/runtime").CodexAppServerRuntimeSession
 >();
+const inFlightCodexOwnedProcs = new Set<import("node:child_process").ChildProcess>();
+function trackCodexOwnedProc(proc: import("node:child_process").ChildProcess): void {
+  inFlightCodexOwnedProcs.add(proc);
+  proc.once("exit", () => { inFlightCodexOwnedProcs.delete(proc); });
+  proc.once("close", () => { inFlightCodexOwnedProcs.delete(proc); });
+}
+async function closeCodexAppServerOnExit(reason: string): Promise<void> {
+  await closeCodexAppServerRuntime({
+    reason,
+    sharedServerUrl: codexAppServerUrl,
+    sessionManager: codexAppServerSessionManager,
+    takeSideThreadSession: () => {
+      const ownedSide = sideThreadOwnedSession;
+      sideThreadOwnedSession = null;
+      return ownedSide;
+    },
+    inFlightOwnedProcs: inFlightCodexOwnedProcs,
+    onBeforeClose: (session) => {
+      if (session.threadId) writebackCodexThread(session.threadId);
+    },
+    log,
+    warn,
+  }).catch((e: any) => {
+    warn(`[codex-app-server] runtime close failed (${reason}): ${e?.message || e}`);
+  });
+}
 function ownedSpawnStartGate(): { nodeId?: string; report: (text: string) => void } {
   return {
     nodeId: NODE_ID || undefined,
@@ -3096,14 +3812,17 @@ function ownedSpawnStartGate(): { nodeId?: string; report: (text: string) => voi
   };
 }
 
-function restoreStatusAfterStartGate(prev: { status: string; task?: string }): void {
+function restoreStatusAfterStartGate(prev: { status: string; task?: string }): boolean {
   const restore = startGateStatusToRestore(lastReportedStatus, prev);
-  if (restore) void reportStatus(restore.status, restore.task).catch(() => {});
+  if (!restore) return false;
+  void reportStatus(restore.status, restore.task).catch(() => {});
+  return true;
 }
 
 async function ensureCodexAppServerSession(): Promise<
   import("./runtime/codex-app-server/runtime").CodexAppServerRuntimeSession
 > {
+  preStartRuntimePhase = false;
   const { openCodexAppServerRuntime } = await import("./runtime/codex-app-server/runtime");
   const existingSession = codexAppServerSessionManager.current();
   if (existingSession && !existingSession.isRunning) {
@@ -3126,9 +3845,12 @@ async function ensureCodexAppServerSession(): Promise<
       commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`,
       commhubToken: AUTH_TOKEN || undefined,
       codexHome: NODE_CODEX_HOME,
+      nodeDir: nodeSecretsDir || NODE_DIR,
+      managedChildEnv: ownedManagedChildEnv(),
       shouldStartQueued: (task) => queuedRowStillPendingOnHub(task.taskId),
       ownedFollowUpAdapter: turnReceiptLedger ? codexOwnedFollowUpAdapter() : undefined,
       onThread: (threadId) => writebackCodexThread(threadId),
+      onOwnedProcSpawned: (proc) => trackCodexOwnedProc(proc),
       onExit: (info) => {
         warn(`[codex-app-server] app-server exited code=${info.code} signal=${info.signal}; next turn will reopen`);
         if (openedRef) codexAppServerSessionManager.invalidate(openedRef);
@@ -3152,6 +3874,94 @@ async function ensureCodexAppServerSession(): Promise<
   writebackCodexThread(session.threadId);
   return session;
 }
+
+// #5675 PR-3 — Phase-1 hot secret activation capability & controller.
+// Excludes host_supervisor daemon, OpenCode V2 copresence/shared serve, claude-code-cli,
+// shared codex-app-server, and grok-build-cli.
+function secretsHotCapable(): boolean {
+  return isHotSecretActivationSupported({
+    role: fileConfig.role,
+    runtime: RUNTIME,
+    grokExecutionMode: GROK_EXECUTION_MODE,
+    codexAppServerUrl,
+    hasNodeSecretsDir: !!nodeSecretsDir,
+    hasNodeIdentity: !!(fileConfig.node_id && fileConfig.network_id),
+  });
+}
+
+const hotSecretsController: HotSecretController | null =
+  nodeSecretsDir && fileConfig.node_id && fileConfig.network_id && fileConfig.role !== "host_supervisor"
+    ? createHotSecretController({
+        nodeDir: nodeSecretsDir,
+        env: process.env,
+        shadowedKeys: bootShadowedSecretKeys,
+        outerEnvKeys: bootOuterEnvKeys,
+        configEnv: fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env : null,
+        initialManagedKeys: initialManagedSecretKeys,
+        hotCapable: secretsHotCapable(),
+        isBusy: () => activeTurnDepth > 0 || !!activeTurnTask,
+        onEnvApplied: async () => {
+          if (respawnScopedReadError || missingRespawnSecretKeys.size > 0) {
+            respawnScopedReadError = null;
+            for (const k of [...missingRespawnSecretKeys]) {
+              if (process.env[k]) missingRespawnSecretKeys.delete(k);
+            }
+            const clearWarning = lastReportedStatus.status === "idle" && !lastReportedStatus.task && missingRespawnSecretKeys.size === 0;
+            void reportStatus(lastReportedStatus.status, clearWarning ? "" : lastReportedStatus.task).catch(() => {});
+          }
+          // 1. codex-sdk: drop cached Codex/Thread handle while preserving live thread id
+          //    so the next turn creates a fresh Codex client inheriting updated process.env.
+          if (RUNTIME === "codex") {
+            if (codexThread?.id) {
+              SESSION_ID = codexThread.id;
+              writebackSession(codexThread.id);
+            }
+            codexThread = null;
+            if (codexStdio) {
+              const oldStdio = codexStdio;
+              codexStdio = null;
+              codexStdioThreadId = null;
+              await oldStdio.close().catch(() => {});
+            }
+          }
+          // 2. codex-app-server (owned subprocess only): gracefully stop resident app-server
+          //    and await child exit while preserving codexAppServerThreadId so the next turn
+          //    respawns cleanly with the updated process.env and resumes the same thread.
+          if (RUNTIME === "codex-app-server" && !codexAppServerUrl) {
+            const session = codexAppServerSessionManager.current();
+            if (session) {
+              if (session.threadId) writebackCodexThread(session.threadId);
+              codexAppServerSessionManager.invalidate(session);
+              try { session.client.close(); } catch { /* noop */ }
+              await terminateOwnedChildProcess(session.proc);
+            }
+            if (sideThreadOwnedSession?.proc) {
+              const ownedSide = sideThreadOwnedSession;
+              sideThreadOwnedSession = null;
+              try { ownedSide.client.close(); } catch { /* noop */ }
+              await terminateOwnedChildProcess(ownedSide.proc);
+            }
+          }
+          // 3. antigravity-acp keeps a warm ACP child across turns (#6005); invalidate it
+          //    so the next turn spawns fresh with the updated process.env while keeping agySessionId.
+          if (RUNTIME === "antigravity") {
+            await import("./runtime/antigravity-acp/runtime")
+              .then((m) => m.invalidateAgyWarmSession("hot-secret-applied"))
+              .catch(() => undefined);
+          }
+          // 4. claude-agent-sdk, grok-acp spawn per-turn child processes
+          //    inheriting process.env; claudeSessionId / grokSessionId remain intact.
+          if (RUNTIME === "claude") {
+            const hp = refreshClaudeHubProviderState("hot-secrets");
+            if (hp.changed) {
+              void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+            }
+          }
+        },
+        log,
+        warn,
+      })
+    : null;
 let codexReceiptRecoveryInFlight: Promise<void> | null = null;
 async function codexFollowUpHubState(entry: OwnedFollowUpReceiptEntry) {
   try {
@@ -3339,6 +4149,9 @@ async function processWithClaude(
   } catch (error: any) {
     return `claude 错误: SDK 平台二进制无法执行 (${process.platform}-${process.arch}): ${error?.message || error}`;
   }
+  // 排错用：#3619 重写解析时删掉了 "using global/glibc binary" 两行，之后日志里看不出这一轮
+  // 到底用了哪个 claude（test668 也因此一直红）。只在二进制确认可执行之后打一行。
+  log(`[claude] using bundled binary: ${claudePath}`);
 
   // Root-safety log (was a hard-fail before 2026-06-24 — see the partner-team host incident). Claude Code's security policy rejects `--dangerously-skip-
   // permissions` when running as root, so the old "bypass permissions" path
@@ -3414,6 +4227,9 @@ async function processWithClaude(
     GET_TASK_TOOL_LINE,
     `- mcp__commhub__send_message(alias, message) — 发纯消息（不要求对方回复）。`,
     `- mcp__commhub__send_reply(task_id, text) — 给某 task 发回复（不会再触发处理）。`,
+    // admin 2026-11-24 —— 真机验收里 opencode 节点没用密钥卡片、反而让人把密钥写进本地文件:把规则写进任务提示。
+    `- mcp__commhub__request_secret(key, label, in_reply_to="${currentTaskId}") — 用户要给你密钥 / 令牌 / 密码时**必须**用它在聊天里弹加密卡片（如 key=GITHUB_TOKEN, label="GitHub 密钥"），然后结束这一轮；**绝不**让用户把密钥贴进聊天或写进文件。保存后它会作为环境变量在你下次启动时生效。`,
+    ...(currentNodeSecretKeysGuidance() ? [`- ${currentNodeSecretKeysGuidance()}`] : []),
     `- mcp__commhub__get_session_status(alias) — 单 agent 详情。`,
     `- mcp__commhub__list_tasks(...) — 查询任务列表。`,
     `拿到子任务 reply 后整合进你给 ${from} 的最终汇报。即便 session 中途断开，只要 parent_task_id 设了系统也会自动交付。`,
@@ -3552,7 +4368,11 @@ async function processWithClaude(
       // `liveAlias` is a Promise<string> wrapper around
       // `aliasResolver.refresh()`; cache hit is microseconds, miss is
       // one round-trip with 2.5 s budget.
-      mcpServers["commhub"] = await createCommhubSdkMcpServer(commhubUrl, commhubToken, liveAlias);
+      mcpServers["commhub"] = await createCommhubSdkMcpServer(commhubUrl, commhubToken, liveAlias, {
+        nodeId: NODE_ID || undefined,
+        projectDir: process.cwd(),
+        nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+      });
       hasInProcessCommhubServer = true;
     } catch (e: any) {
       log(`[claude] ⚠ commhub SDK MCP server init failed (${e?.message || e}); falling back to type:"http" (known-broken, see #102 smoke).`);
@@ -3706,6 +4526,7 @@ async function processWithClaude(
     },
   };
   const budget = currentMaxBudget();  // RFC-024 — re-read per think for hot-apply
+  Object.assign(options.env, ownedManagedChildEnv());
   if (budget > 0) options.maxBudgetUsd = budget;
   // #130 hotfix — intern-s2-preview emits Anthropic-spec `tool_use` content
   // blocks only when biased by a system prompt; the default tool_choice:auto
@@ -3786,11 +4607,15 @@ async function processWithClaude(
     claudeMessagesThisAttempt = 0;
     let timedOut = false;
     const attemptStart = Date.now();
+    let stoppedPartial = "";
+    let userStoppedAttempt = false;
     try {
       result = await withTimeout(async (signal) => {
         let inner = "";
         const ac = new AbortController();
         options.abortController = ac;
+        // #5332 —— 让 processControlInstruction 能停止当前这一次尝试
+        currentClaudeAbort = ac;
         const forward = () => ac.abort();
         signal.addEventListener("abort", forward, { once: true });
         // #4010 —— idle 看门狗：每收到一条消息 poke 一次；连续无消息到点就 abort。
@@ -3800,6 +4625,7 @@ async function processWithClaude(
         const idleWatch = startIdleWatchdog({
           idleMs,
           onFire: (idleForMs) => {
+            if (ac.signal.aborted) return;
             claudeIdleRef.v = { idleForMs, lastItem: lastClaudeMessageType };
             log(`[claude] idle ${Math.round(idleForMs / 1000)}s 无任何消息（上限 ${Math.round(idleMs / 1000)}s，最后一条=${lastClaudeMessageType ?? "无"}）；abort 本次尝试`);
             ac.abort();
@@ -3808,10 +4634,22 @@ async function processWithClaude(
         try {
           const messages = query({ prompt, options });
           const resultTracker = createClaudeResultTracker<{ m: any; cls: NonNullable<ReturnType<typeof classifyRuntimeResult>> }>();
+          if (typeof localStreamBus !== "undefined") localStreamBus.emitPhase("spawning");
           evidence?.submitted();
           for await (const message of messages) {
             evidence?.consumed();
             const m = message as any;
+            if (typeof emitClaudeMessageToBus === "function" && typeof localStreamBus !== "undefined") {
+              emitClaudeMessageToBus(localStreamBus, m);
+            }
+            if (typeof summarizeClaudeMessageForRemoteStage === "function" && evidence?.reportStage) {
+              const stageUpdate = summarizeClaudeMessageForRemoteStage(m);
+              if (stageUpdate) evidence.reportStage(stageUpdate);
+            }
+            if (m.type === "stream_event" && m.event?.type === "content_block_delta"
+                && m.event.delta?.type === "text_delta" && typeof m.event.delta.text === "string") {
+              stoppedPartial += m.event.delta.text;
+            }
             // #4010 —— 「有消息」就是有进展：重置 idle 计时，并记下类型用于超时定位。
             idleWatch.poke();
             claudeMessagesThisAttempt += 1;
@@ -3892,6 +4730,8 @@ async function processWithClaude(
                   inner = m.result;
                 }
               } else {
+                const failure = m.error || m.result || (Array.isArray(m.errors) ? m.errors.join("; ") : "") || "未知错误";
+                if (ac.signal.reason === userClaudeAbort && isTurnAbort(failure)) throw userClaudeAbort;
                 inner = `执行出错: ${m.error || m.result || "未知错误"}`;
               }
             }
@@ -3994,8 +4834,11 @@ async function processWithClaude(
               inner = formatClassificationForUser(cls, { runtime: "claude-agent-sdk", usage: m.usage });
             }
           }
+          if (ac.signal.reason === userClaudeAbort && !inner) throw userClaudeAbort;
           return inner;
         } finally {
+          userStoppedAttempt = ac.signal.reason === userClaudeAbort;
+          if (currentClaudeAbort === ac) currentClaudeAbort = null;
           idleWatch.stop();
           signal.removeEventListener("abort", forward);
         }
@@ -4005,6 +4848,12 @@ async function processWithClaude(
     } catch (err: any) {
       const idleHit = claudeIdleHit();
       timedOut = err instanceof TimeoutError || idleHit !== null;
+      if (!timedOut && userStoppedAttempt && isTurnAbort(err)) {
+        // Bypass vendor retries for the explicit stop without reclassifying watchdog aborts.
+        throw Object.assign(new Error(String(err?.message ?? err), { cause: err }), {
+          name: "AbortError", partialReplyText: stoppedPartial,
+        });
+      }
       // #4010 —— idle 到点走的是 abort，不是 TimeoutError；错误串要能自己说清
       // 「卡在哪一步」。只写 "timed out after 300000ms" 时，读的人无法区分
       // 「一直没动」与「一直在动但总量超了」，而两者的下一步动作相反。
@@ -4080,6 +4929,10 @@ async function processWithClaude(
         break;
       }
 
+      if (suppressActiveTurnRetries) {
+        log(`[claude] stop requested; suppressing automatic retry`);
+        break;
+      }
       if (attempt < CLAUDE_MAX_RETRIES) {
         // Exponential backoff 4s, 8s + 0-1s jitter. Jitter spreads herd
         // retries across the vendor's recovering queue.
@@ -4115,9 +4968,13 @@ let codexThread: any = null;
 // Codex instructions — balance autonomy + safety. Earlier version banned
 // all comm tools, killing multi-agent coordination. Now we allow them
 // with clear guardrails so agents can collaborate without infinite loops.
+const initialCodexSecretKeys = currentNodeSecretKeys();
+const initialCodexSecretGuidance = formatConfiguredSecretKeysGuidance(initialCodexSecretKeys);
+const codexSecretKeysHint = createSecretKeysHintTracker(currentNodeSecretKeys, SYSTEM_PROMPT ? undefined : initialCodexSecretKeys);
 const CODEX_INSTRUCTIONS = SYSTEM_PROMPT || [
   `你是 ${ALIAS}，一个 AI Agent 节点，工作目录：${process.cwd()}。`,
   `你通过通信网络（CommHub）接收任务并和其他 agent 协作。`,
+  ...(initialCodexSecretGuidance ? [``, initialCodexSecretGuidance] : []),
   ``,
   `【可用通信工具】`,
   `- mcp_commhub__send_task(alias, task)：派任务给指定 agent，等其 LLM 处理完返回 reply（同步语义）。`,
@@ -4261,7 +5118,7 @@ async function processWithCodex(
   }
 
   if (!codexThread) {
-    const codex = createCodex(Codex, CODEX_CONFIG, getCodexBinResolution());
+    const codex = createCodex(Codex, CODEX_CONFIG, getCodexBinResolution(), buildLiveOwnedChildEnv());
     const codexModel = resolveCodexModel(MODEL);
     // #149 (Vincent 5448) — yolo flags now read from config.json `flags` block
     // (written by anet wizard for codex-sdk runtime), fall back to hardcoded
@@ -4292,7 +5149,7 @@ async function processWithCodex(
 
   const codexModelName = resolveCodexModel(MODEL);
   log(`[codex] model=${codexModelName} thread=${codexThread?.id || "new"}`);
-  const promptText = task; // developer_instructions 已包含行为规则
+  const promptText = prependConfiguredSecretKeysHint(task, codexSecretKeysHint.nextHint()); // developer_instructions 已包含行为规则，首轮/热更新时补充最新密钥变量名
   // Codex SDK 支持 structured input: text + local_image
   const input: any = images?.length
     ? [{ type: "text", text: promptText }, ...images.map(p => ({ type: "local_image", path: p }))]
@@ -4314,13 +5171,20 @@ async function processWithCodex(
     // cancellation cleanly when the deadline fires.
     const outcome = await withTimeout(
       async (signal) => {
+        localStreamBus.emitPhase("connecting");
         const { events } = await codexThread.runStreamed(input, { signal });
+        localStreamBus.emitPhase("prompting");
         evidence?.submitted();
         let finalResponse = "";
         let usage: any = null;
         let itemCount = 0;
         for await (const ev of events) {
           evidence?.consumed();
+          emitCodexEventToBus(localStreamBus, ev);
+          if (evidence?.reportStage) {
+            const stageUpdate = summarizeCodexEventForRemoteStage(ev);
+            if (stageUpdate) evidence.reportStage(stageUpdate);
+          }
           evSeen++;
           lastEvAt = Date.now();
           if (ev.type === "item.started") {
@@ -4356,7 +5220,10 @@ async function processWithCodex(
     //   却是 300 秒后的超时。只在失败时说话的仪表,警告不了任何人。
     const pressure = compactionPressure(inTokens, CODEX_CONFIG.model_auto_compact_token_limit);
     if (pressure.text) log(pressure.text);
-    if (codexThread?.id) writebackSession(codexThread.id);
+    if (codexThread?.id) {
+      SESSION_ID = codexThread.id;
+      writebackSession(codexThread.id);
+    }
     // Auto-compact 由 Codex CLI 原生处理（model_auto_compact_token_limit=200000）
 
     // #261 P1 redirect — classify codex turn result so silent reject
@@ -4410,7 +5277,7 @@ async function processWithCodex(
       return `执行出错: 线程 rollout 混用了 codex 版本(缺 ordinal),无法恢复;原文件未改动。见节点日志 [codex] 行与 board #734。`;
     }
     log(`codex thread error: ${e.message}, 重建`);
-    const codex = createCodex(Codex, CODEX_CONFIG, getCodexBinResolution());
+    const codex = createCodex(Codex, CODEX_CONFIG, getCodexBinResolution(), buildLiveOwnedChildEnv());
     // #534 — the rebuild used to hard-code danger-full-access + never, so a
     // read-only / workspace-write node silently got full access on retry.
     codexThread = rebuildCodexSdkThread(codex, fileConfig?.flags, resolveCodexModel(MODEL));
@@ -4447,7 +5314,7 @@ async function ensureCodexStdio(): Promise<import("./runtime/codex-stdio-client"
     codexStdioThreadId = null;
   });
   client.on("error", (err: Error) => log(`[codex-stdio] subprocess error: ${err.message}`));
-  client.start({ cwd: process.cwd() });
+  client.start({ cwd: process.cwd(), env: ownedManagedChildEnv() });
   await client.request("initialize", { clientInfo: { name: "anet/agent-node", version: AGENT_NODE_VERSION } });
   codexStdio = client;
   return client;
@@ -4490,7 +5357,8 @@ async function processWithCodexStdio(
   }
 
   // Build UserInput[] mirroring the SDK runtime's text + local_image shape.
-  const input: Array<{ type: string; text?: string; path?: string }> = [{ type: "text", text: task }];
+  const promptText = prependConfiguredSecretKeysHint(task, codexSecretKeysHint.nextHint());
+  const input: Array<{ type: string; text?: string; path?: string }> = [{ type: "text", text: promptText }];
   if (images?.length) for (const p of images) input.push({ type: "localImage", path: p });
 
   // Listen for the item.completed agentMessage and turn.completed for THIS turn.
@@ -4562,12 +5430,15 @@ async function processWithCodexStdio(
 // ══════════════════════════════════════
 function buildGrokCommhubPrompt(task: string, from: string): string {
   const currentTaskId = process.env.CURRENT_TASK_ID || "(unknown)";
+  const runtimeLabel = RUNTIME === "antigravity" ? "Antigravity ACP" : "Grok Build ACP";
+  const secretGuidance = currentNodeSecretKeysGuidance();
   return [
     `你是 ${ALIAS}，CommHub 网络中的 AI 节点。`,
     ``,
     `【Agent Network 接入边界】`,
     `- agent-node 已负责从 CommHub 收取任务、上报状态，并把你的最终文本回复给 ${from}。`,
-    `- 你当前通过 Grok Build ACP 推理，不要声称 MCP servers 正在连接，也不要要求用户等待 MCP 工具就绪。`,
+    `- 你当前通过 ${runtimeLabel} 推理，不要声称 MCP servers 正在连接，也不要要求用户等待 MCP 工具就绪。`,
+    ...(secretGuidance ? [`- ${secretGuidance}`] : []),
     `- 如果任务只是要求回答、总结、分析或生成文本，请直接完成任务。`,
     // #201 Layer 1 — soften defensive prompt: agent-node 的 explicit-delegation
     // wrapper 会优先拦截派发指令，但 parser 可能漏拦（已知 long tail）。当
@@ -4664,12 +5535,33 @@ async function processWithOpencode(
   debug(`[${OPENCODE_PROCESS_BUNDLE_MARKER}] dispatch`);
   if (opencodeMode === "copresence") {
     const runtime = await ensureOpencodeCopresenceRuntime();
+    if (opencodeSkippedProviders.length > 0) {
+      let activeModel: string | undefined = opencodeEffectiveModel || MODEL;
+      try {
+        const sel = await (runtime as any)?.selectedSessionModel?.(runtime.sessionId);
+        if (sel && typeof sel.providerID === "string" && typeof sel.id === "string" && sel.providerID && sel.id) {
+          activeModel = `${sel.providerID}/${sel.id}`;
+        }
+      } catch { /* fall back to cached effective / configured model */ }
+      const skippedErr = formatSkippedProviderTurnError(activeModel, opencodeSkippedProviders);
+      if (skippedErr) {
+        const err: any = new Error(skippedErr.userReplyText);
+        err.code = "opencode_provider_secret_missing";
+        err.userReplyText = skippedErr.userReplyText;
+        throw err;
+      }
+    }
     // #1879 ③ —— 归属：这条排队项是谁的（task id + 提交者）。
     const queueOwner = { taskId: taskId ?? null, sender: _from || null };
     const outcome = await runtime.submit(task, currentOpencodeTimeout().valueMs, _from, {
       onSubmitted: evidence?.submitted,
       onConsumed: evidence?.consumed,
       onCapacityRetry: reportCapacityRetry,
+      onLiveEvent: (ev) => {
+        emitLiveStreamEventToBus(localStreamBus, ev, taskId);
+        const stageUpdate = summarizeLiveStreamEventForRemoteStage(ev);
+        if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+      },
       // #1879 —— 选「排队」的第一半：等待期间把「在等、等了多久」持续报出去。
       // 节点会话行本来就带 task 文本，Hub/客户端的节点卡片直接显示它 ⇒ 不用翻日志，
       // 也不会被误读成「节点卡死」。30 分钟硬预算不变（那是在兜住合法的长构建）。
@@ -4728,6 +5620,10 @@ async function processWithOpencode(
       throw error;
     });
     clearBusyNote();
+    if (OPENCODE_GENERATION === "v2") {
+      // #6047 — 非阻塞旁路刷新本轮用量增量与上下文快照，绝不阻塞主回合返回。
+      void pollOpencodeSessionModel().catch(() => {});
+    }
     log(`[opencode-copresence] turn done | reply=${outcome.replyText.length}ch session=${runtime.sessionId.slice(0, 12)}`);
     return outcome.replyText || "（无回复）";
   }
@@ -4792,6 +5688,11 @@ async function processWithOpencode(
     warn,
     onSubmitted: evidence?.submitted,
     onConsumed: evidence?.consumed,
+    onLiveUpdate: (update) => {
+      emitAcpUpdateToBus(localStreamBus, update);
+      const stageUpdate = summarizeAcpUpdateForRemoteStage(update);
+      if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+    },
     onCapacityRetry: reportCapacityRetry,
   }).catch((error: unknown) => { throw withOpenCodeFreeTierHint(error); });
 
@@ -5018,6 +5919,7 @@ async function processWithPi(
 async function ensureOpencodeCopresenceRuntime(): Promise<
   import("./runtime/opencode-copresence/runtime").OpenCodeCopresenceSession
 > {
+  preStartRuntimePhase = false;
   if (opencodeCopresenceSession?.isRunning) return opencodeCopresenceSession;
   if (fileConfig.sourceDelivery && opencodeCopresenceSession) throw Error("source_resume_no_reopen_rotation_required");
   if (opencodeBorrowedCli && opencodeCopresenceSession) {
@@ -5045,10 +5947,8 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
       if (typeof sharedServerUrl !== "string" || typeof sharedServerPasswordFile !== "string") {
         throw new Error("Shared OpenCode Server requires URL and password file");
       }
-      const passwordStat = statSync(sharedServerPasswordFile);
-      if (!passwordStat.isFile() || (passwordStat.mode & 0o077) !== 0) {
-        throw new Error("Shared OpenCode Server password file must be a private regular file");
-      }
+      // 权限位只在 Linux/macOS 上有意义；Windows 上改查访问控制列表（shared/private-file.ts）。
+      assertPrivateFile(sharedServerPasswordFile, "Shared OpenCode Server password file must be a private regular file");
       sharedServer = { url: sharedServerUrl, password: readFileSync(sharedServerPasswordFile, "utf8").trim(), passwordFile: sharedServerPasswordFile };
     }
     const borrowed = opencodeBorrowedCli
@@ -5078,6 +5978,7 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
         nonce: process.env.ANET_SOURCE_RESUME_NONCE, binary: INITIAL_OPENCODE_BIN!, model: MODEL,
         expectedVersion: fileConfig.sourceDelivery.expected_version, sessionId: opencodeSessionId!, newSession: NEW_SESSION, nodeId: NODE_ID });
     }
+    opencodeSkippedProviders = [];
     const opened = sourceOpened ?? await openOpenCodeCopresenceRuntime({
       // #543 — V1 nodes pass the V1 backend, i.e. exactly the pre-#543 default.
       backend: opencodeBackendFor(OPENCODE_GENERATION ?? "v1"),
@@ -5095,7 +5996,57 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
       newSession: NEW_SESSION,
       ...(borrowed ? { borrowedV1: borrowed } : {
         commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`, commhubToken: AUTH_TOKEN, commhubAlias: ALIAS,
+        // V2 owned nodes: let the agent send files to the user (same bridge as Grok / Antigravity).
+        commhubUpload: (OPENCODE_GENERATION ?? "v1") === "v2" && ACP_UPLOAD_MCP_ENTRY.uploadMcpCommand ? {
+          command: ACP_UPLOAD_MCP_ENTRY.uploadMcpCommand, args: ACP_UPLOAD_MCP_ENTRY.uploadMcpArgs,
+          hubUrl: COMMHUB_URL, alias: ALIAS, nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+          nodeId: NODE_ID || undefined, projectDir: process.cwd(),
+        } : undefined,
+        managedChildEnv: ownedManagedChildEnv(),
         providerEnvKeys: fileConfig.env && typeof fileConfig.env === "object" ? Object.keys(fileConfig.env) : [],
+        attachExcludedEnvNames: collectAttachExcludedEnvNames(),
+        attachOuterEnv: LAUNCHER_SECRET_HANDSHAKE.launcherSecretsDelegated ? startupOuterEnv : undefined,
+        allowMissingProviderCredentials: false,
+        allowedMissingProviderCredentialKeys: await (async () => {
+          // When a modern Hub responded with authoritative `revoked_env_names` (including `[]`),
+          // both `revoked-vault-keys.json` and `knownRevokedSecretKeys` are already synchronized.
+          // When offline, timed out, skipped, or talking to a legacy Hub (`revoked_env_names` omitted),
+          // reload the local `revoked-vault-keys.json` fallback cache.
+          // Both respawn and cold-start offline revocation degrade strictly for known revoked keys;
+          // never-granted typo keys remain fail-closed.
+          if (nodeSecretsDir && !hubAuthoritativeRevokedNamesSynced) {
+            replaceKnownRevokedSecretKeys(await loadRevokedVaultKeyNames(nodeSecretsDir));
+          }
+          if (!IS_RESPAWNED_GENERATION && knownRevokedSecretKeys.size === 0) return undefined;
+          const allowed = new Set<string>();
+          const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
+          for (const key of knownRevokedSecretKeys) {
+            if (!process.env[key]) {
+              allowed.add(key);
+              if (cfgEnv) {
+                for (const [aliasKey, val] of Object.entries(cfgEnv)) {
+                  if (val && typeof val === "object" && (val as { _envRef?: unknown })._envRef === key) {
+                    allowed.add(aliasKey);
+                  }
+                }
+              }
+            }
+          }
+          return allowed.size > 0 ? allowed : undefined;
+        })(),
+        onSkippedNativeProviders: (skipped) => {
+          opencodeSkippedProviders = [...skipped];
+          const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
+          for (const entry of skipped) {
+            for (const envKey of entry.missingEnvKeys) {
+              const rawRef = cfgEnv && cfgEnv[envKey] && typeof cfgEnv[envKey] === "object"
+                ? (cfgEnv[envKey] as { _envRef?: unknown })._envRef
+                : undefined;
+              const rootKey = typeof rawRef === "string" && rawRef.trim() ? rawRef.trim() : envKey;
+              missingRespawnSecretKeys.add(rootKey);
+            }
+          }
+        },
         sharedServer,
         resumeSessionId: opencodeSessionId,
         reconcileResumedModel: reconcileDecision,
@@ -5118,6 +6069,9 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
       throw new Error("OpenCode copresence server exited while opening");
     }
     opencodeCopresenceSession = opened;
+    if (opencodeSkippedProviders.length > 0 && !activeTurnTask) {
+      void reportStatus("idle").catch(() => {});
+    }
     void sessionControlBridge?.register();
     if (OPENCODE_GENERATION === "v2") void pollOpencodeSessionModel();
     // #5123 —— 启动恢复：配置里存过档位就尽力应用一次（best-effort，绝不阻断启动；
@@ -5147,7 +6101,9 @@ async function ensureOpencodeCopresenceRuntime(): Promise<
       const { publishBorrowedLaunchHealth } = await import("./shared/opencode-borrowed-launch-health");
       clearBorrowedLaunchHealth = publishBorrowedLaunchHealth(configFilePath, process.env.ANET_BORROWED_V1_LAUNCH_ID);
     }
-    log(borrowed ? "[opencode-copresence] borrowed existing V1 session; Host/TUI lifecycle remains with its Owner" : `[opencode-copresence] human TUI launcher: ${opened.attachScriptPath}`);
+    // No attach script is written on Windows; the "ready" line above already carries the command.
+    if (borrowed) log("[opencode-copresence] borrowed existing V1 session; Host/TUI lifecycle remains with its Owner");
+    else if (process.platform !== "win32") log(`[opencode-copresence] human TUI launcher: ${opened.attachScriptPath}`);
     return opened;
   });
 }
@@ -5216,6 +6172,11 @@ async function processWithOwnedFollowUpReplyOnly(entry: OwnedFollowUpReceiptEntr
     resumeOwnedFollowUp: entry, interactiveDashboardTask: true, log,
     onSubmitted: replyEvidence.submitted,
     onConsumed: () => replyEvidence.consumed({ threadId: entry.threadId, turnId: entry.ownerTurnId }),
+    onLiveEvent: (ev) => {
+      emitLiveStreamEventToBus(localStreamBus, ev, entry.taskId);
+      const stageUpdate = summarizeLiveStreamEventForRemoteStage(ev);
+      if (stageUpdate) replyEvidence.reportStage?.(stageUpdate);
+    },
     onActivity: event => { if (event.turnId === entry.ownerTurnId) replyEvidence.activity({ taskId: entry.taskId, threadId: entry.threadId, turnId: event.turnId }); },
   });
   if (outcome.failed) codexModelAuth.noteError(outcome.replyText);
@@ -5261,6 +6222,7 @@ async function processWithCodexAppServer(
   steerIfExternalTurn = false,
   evidence?: TaskRuntimeEvidenceReporter,
   trackReceipt = true,
+  stopTurn?: UserStoppedTurn,
 ): Promise<string> {
   // This compatibility slice can recover an identity-proven V2 answer, but
   // it does not yet admit/replay an injected action through the old adapter.
@@ -5288,7 +6250,14 @@ async function processWithCodexAppServer(
     // Keep queue audience explicit: generic bridge steering is not proof of a human request.
     interactiveDashboardTask: steerIfExternalTurn,
     log,
+    onLiveEvent: (ev) => {
+      emitLiveStreamEventToBus(localStreamBus, ev, taskId);
+      const stageUpdate = summarizeLiveStreamEventForRemoteStage(ev);
+      if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+    },
     onActivity: (event) => {
+      if (event.kind === "agent_delta") localStreamBus.emitPhase("streaming", taskId);
+      else if (event.kind === "item_started") localStreamBus.emitPhase("running_tool", taskId);
       if (!followUpOwnerTurnId || event.turnId === followUpOwnerTurnId)
         evidence?.activity({ taskId: event.taskId, threadId: session.bridge.getThreadId(), turnId: event.turnId });
       const now = Date.now();
@@ -5305,6 +6274,7 @@ async function processWithCodexAppServer(
     },
     onSubmitted: evidence?.submitted,
     onConsumed: (event) => {
+      if (stopTurn) stopTurn.codexTurnId = event.turnId;
       const threadId = session.bridge.getThreadId();
       const inboxId = taskId ? queuedInboxRowByTask.get(taskId) : undefined;
       if (trackReceipt && taskId && inboxId && turnReceiptLedger) {
@@ -5347,6 +6317,15 @@ async function processWithCodexAppServer(
   return codexAppServerReplyOrThrow(outcome);
 }
 
+async function closeAntigravityWarmRuntime(reason: string): Promise<void> {
+  if (RUNTIME !== "antigravity") return;
+  await import("./runtime/antigravity-acp/runtime")
+    .then((m) => m.closeAgyWarmSession(reason))
+    .catch((e: any) => {
+      warn(`[antigravity] warm session close failed (${reason}): ${e?.message || e}`);
+    });
+}
+
 /**
  * Antigravity CLI（agy）—— 正常 ACP runtime 的回合执行。
  *
@@ -5362,7 +6341,17 @@ async function processWithAntigravity(
 ): Promise<string> {
   const { checkAgyReadiness } = await import("./runtime/antigravity-acp/readiness");
   const readiness = checkAgyReadiness();
-  if (!readiness.ok) throw new Error(readiness.message);
+  if (!readiness.ok) {
+    const err = new Error(readiness.message) as Error & { code?: string; userReplyText?: string };
+    if (readiness.missingBinary) err.code = "ENOENT";
+    if (readiness.userReplyText) {
+      err.userReplyText = readiness.userReplyText;
+    } else if (readiness.missingBinary) {
+      const { attachAcpUserReplyText } = await import("./runtime/acp-runner/user-error");
+      attachAcpUserReplyText(err, "antigravity");
+    }
+    throw err;
+  }
   // 版本是建议值：不钉死，只提醒。真出兼容问题再按提示装回/换基线。
   if (readiness.state !== "pinned") warn(`[antigravity] ${readiness.message}`);
   if (images?.length) {
@@ -5374,11 +6363,20 @@ async function processWithAntigravity(
     commhubUrl: COMMHUB_URL,
     alias: ALIAS,
     authToken: AUTH_TOKEN || undefined,
+    ...ACP_UPLOAD_MCP_ENTRY,
     nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+    nodeId: NODE_ID || undefined,
+    projectDir: process.cwd(),
   });
 
-  const { runAgyAcpTurn } = await import("./runtime/antigravity-acp/runtime");
-  const runOnce = (sessionId?: string) => runAgyAcpTurn({
+  const {
+    runAgyAcpTurn,
+    getDefaultAgyWarmSession,
+    invalidateAgyWarmSession,
+  } = await import("./runtime/antigravity-acp/runtime");
+  const runOnce = (sessionId?: string) => {
+    const attemptLoginGen = agyLoginGeneration;
+    return runAgyAcpTurn({
     prompt: buildGrokCommhubPrompt(task, from),
     cwd: process.cwd(),
     sessionId,
@@ -5388,6 +6386,8 @@ async function processWithAntigravity(
     // `model: MODEL || undefined`，这里补齐同一行。
     model: MODEL || undefined,
     mcpServers,
+    // #6005 — 常驻热保活 `agy acp` 子进程与会话复用，消灭每轮 10–30s 冷启动。
+    warmSession: getDefaultAgyWarmSession(),
     // #agy-timeout —— 原来这里写死 300s（和 grok 一样），但真机上一条 7.5 分钟的
     // 长文任务直接被判 idle 超时。agy 的默认放宽到 15 分钟，同时支持通用开关
     // ACP_IDLE_TIMEOUT_MS / flags.acpIdleTimeoutMs（历史键 GROK_ACP_TIMEOUT_MS /
@@ -5402,20 +6402,66 @@ async function processWithAntigravity(
     // admin 2026-11-21「上一轮下一轮应该知道的吧」—— 真的不知道：这里原来没传 sessionId，
     // 每轮任务都是全新 session/new，agy 节点没有跨任务记忆，和 claude(claudeSessionId) /
     // grok ACP 模式(grokSessionId)不一致。续会话、写回同一份 config.json，和那两个一样的机制。
-    onSession: (newSessionId: string) => { agySessionId = newSessionId; writebackSession(newSessionId); },
+    // 若在途期间已完成切号（agyLoginGeneration 递增），忽略旧账号回合的 sessionId，避免覆盖新账号状态。
+    onSession: (newSessionId: string) => {
+      if (agyLoginGeneration !== attemptLoginGen) return;
+      agySessionId = newSessionId;
+      writebackSession(newSessionId);
+    },
+    onPhase: (phase) => {
+      localStreamBus.emitPhase(phase);
+      const stageUpdate = summarizePhaseForRemoteStage(phase);
+      if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+    },
+    onLiveUpdate: (update) => {
+      emitAcpUpdateToBus(localStreamBus, update);
+      const stageUpdate = summarizeAcpUpdateForRemoteStage(update);
+      if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+    },
+    shouldSuppressRetry: () => suppressActiveTurnRetries,
     onSubmitted: evidence?.submitted,
     onConsumed: evidence?.consumed,
-    onStderr: (line) => { observeInteractivePrompt(line); debug(`[agy-stderr] ${line}`); },
-  });
+    onStderr: (line) => {
+      observeInteractivePrompt(line);
+      if (localStreamBus.hasSubscribers()) {
+        localStreamBus.emit("stdout", { stream: "stderr", text: line });
+      }
+      debug(`[agy-stderr] ${line}`);
+    },
+    nodeDir: nodeSecretsDir || NODE_DIR || undefined,
+    managedChildEnv: ownedManagedChildEnv(),
+    warn,
+    });
+  };
+
+  const recordAgyModel = (result: { effectiveModel?: string; modelSource?: "readback" | "set_model" | "argv" | "default" }) => {
+    if (result.effectiveModel !== agyEffectiveModel || result.modelSource !== agyModelSource) {
+      agyEffectiveModel = result.effectiveModel;
+      agyModelSource = result.modelSource;
+      log(`[antigravity] #1958 model=${result.effectiveModel ?? "(unknown)"} source=${result.modelSource ?? "unknown"}${MODEL && result.effectiveModel !== MODEL ? ` configured=${MODEL}` : ""}`);
+    }
+  };
+
+  const logAgyWarmOutcome = (result: { reusedWarmSession?: boolean; warmMissReason?: string; sessionId: string }) => {
+    const warmTag = result.reusedWarmSession
+      ? "hit"
+      : `miss(reason=${result.warmMissReason ?? "no_entry"})`;
+    log(`[antigravity] warm=${warmTag} session=${String(result.sessionId).slice(0, 8)}`);
+  };
 
   // agy 只续「本次进程内」的会话：不拿 SESSION_ID（它是 cfg.session 的读回值），
   // 见 agySessionId 的声明处那段真机复现说明。
   const firstSessionId = agySessionId || undefined;
   try {
     const result = await runOnce(firstSessionId);
+    logAgyWarmOutcome(result);
+    recordAgyModel(result);
     clearInteractivePrompt("turn-completed");
+    if (result.stopReason === "cancelled") throw new AcpTurnCancelledError(result.replyText);
+    void agyQuotaMonitor?.refreshAfterTurn().catch(() => {});
     return result.replyText;
   } catch (e: any) {
+    if (e instanceof AcpTurnCancelledError) throw e;
     // admin 2026-11-22「这个能修一下吗」（公众号鸽连续两次 session/prompt idle 30 分钟）——
     // 卡死的会话会一直卡死：agy 侧那条 session 停在未完成的一轮，之后 session/load 进去
     // 再 prompt 依旧不出帧，于是同一个任务重试也是再等 30 分钟。
@@ -5425,10 +6471,21 @@ async function processWithAntigravity(
     if (failedSession) {
       clearAgySession(`turn failed (${String(e?.message || e).slice(0, 80)})`);
     }
-    if (firstSessionId) {
+    await invalidateAgyWarmSession("turn failed");
+    if (firstSessionId && !suppressActiveTurnRetries) {
       warn(`[antigravity] resumed session failed (${e?.message || e}); retrying once with a fresh session`);
       const result = await runOnce(undefined);
+      logAgyWarmOutcome(result);
+      recordAgyModel(result);
       clearInteractivePrompt("turn-completed");
+      if (result.stopReason === "cancelled") throw new AcpTurnCancelledError(result.replyText);
+      void agyQuotaMonitor?.refreshAfterTurn().catch(() => {});
+      // 2026-11-23 负责人 review 第 3 条：回放判决失败后换新会话重做成功时，用户看到的不能是一条
+      // 普通回复 —— 那等于悄悄丢了上下文。只有「回放型失败」才加这句人话；其它失败（idle 超时等）
+      // 原有语义不变。
+      if (e?.code === "agy_replay_only_no_new_content") {
+        return withFreshSessionRetryNote(result.replyText);
+      }
       return result.replyText;
     }
     throw e;
@@ -5503,22 +6560,16 @@ async function processWithGrok(
   // ALIAS/AUTH_TOKEN/COMMHUB_URL reads stay here; the helper is pure.
   const { buildGrokMcpServers } = await import("./goals/loops-grok-wire");
   // #693 — local stdio MCP: controlled path → Hub file_id (cross-host upload bridge)
-  const uploadMcpHere = new URL(".", import.meta.url).pathname;
-  const uploadMcpEntry = [
-    join(uploadMcpHere, "upload-file-mcp-stdio.js"),
-    join(uploadMcpHere, "upload-file-mcp-stdio.ts"),
-  ].find((c) => existsSync(c));
   const grokMcpServers = buildGrokMcpServers({
     commhubUrl: COMMHUB_URL,
     alias: ALIAS,
     authToken: AUTH_TOKEN || undefined,
     loopsUrl: process.env.LOOPS_MCP_URL,
     loopsToken: process.env.LOOPS_MCP_TOKEN,
-    uploadMcpCommand: uploadMcpEntry
-      ? (uploadMcpEntry.endsWith(".ts") ? (process.env.BUN_BIN || "bun") : process.execPath)
-      : undefined,
-    uploadMcpArgs: uploadMcpEntry ? [uploadMcpEntry] : undefined,
+    ...ACP_UPLOAD_MCP_ENTRY,
     nodeDir: typeof NODE_DIR === "string" ? NODE_DIR : undefined,
+    nodeId: NODE_ID || undefined,
+    projectDir: process.cwd(),
   });
 
   // #204 preview.7 — per-node isolated cwd. preview.2 → preview.6 chain
@@ -5644,6 +6695,20 @@ async function processWithGrok(
         defaultMs: 15000,
       }).valueMs,
       onSession: (newSessionId) => writebackGrokSession(newSessionId),
+      onPhase: (phase) => {
+        localStreamBus.emitPhase(phase);
+        const stageUpdate = summarizePhaseForRemoteStage(phase);
+        if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+      },
+      onLiveUpdate: (update) => {
+        emitAcpUpdateToBus(localStreamBus, update);
+        const stageUpdate = summarizeAcpUpdateForRemoteStage(update);
+        if (stageUpdate) evidence?.reportStage?.(stageUpdate);
+      },
+      shouldSuppressRetry: () => suppressActiveTurnRetries,
+      nodeDir: nodeSecretsDir || NODE_DIR || undefined,
+      managedChildEnv: ownedManagedChildEnv(),
+      warn,
       onEvent: (event, state) => {
         // #1917 ① — the ACP session/update stream is the activity signal the
         // node log never showed. `onEvent` hands us the raw notification and
@@ -5670,6 +6735,9 @@ async function processWithGrok(
       // a failure shape nobody has classified yet is never made quiet.
       onStderr: (line) => {
         observeInteractivePrompt(line);
+        if (localStreamBus.hasSubscribers()) {
+          localStreamBus.emit("stdout", { stream: "stderr", text: line });
+        }
         const emission = stderrAggregator.observe(line);
         if (!emission) return;
         if (emission.level === "warn") warn(emission.line);
@@ -5689,6 +6757,10 @@ async function processWithGrok(
       log(`[grok] #1958 model=${result.effectiveModel ?? "(unknown)"} source=${result.modelSource}${MODEL && result.effectiveModel !== MODEL ? ` configured=${MODEL}` : ""}`);
     }
     log(`[grok] done ${label} | ${dt}ms | session=${result.sessionId.slice(0, 8)} | chunks=${result.state.chunks} replay_skipped=${result.state.skippedReplay}`);
+    if (result.stopReason === "cancelled") {
+      clearInteractivePrompt("turn-completed");
+      throw new AcpTurnCancelledError(sanitizeGrokCommhubLeak(result.replyText));
+    }
     let replyText = sanitizeGrokCommhubLeak(result.replyText.trim() || "（无回复）");
 
     // #205 Step 2 (simplified per Vincent 6420 — "不用管吧生成哪就哪").
@@ -5738,10 +6810,12 @@ async function processWithGrok(
 // ══════════════════════════════════════
 function buildGrokCliCommhubPrompt(task: string, from: string): string {
   const currentTaskId = process.env.CURRENT_TASK_ID || "(unknown)";
+  const secretGuidance = currentNodeSecretKeysGuidance();
   const runtimePrompt = [
     `你是 ${ALIAS}，CommHub 网络中的 AI 节点。`,
     `agent-node 已负责从 CommHub 收取任务，并会把你的最终文本回复给 ${from}。`,
     `你当前通过 Grok Build CLI 的 headless 单轮模式执行；不要声称自己正在等待 TUI 输入，也不要轮询或确认 inbox。`,
+    ...(secretGuidance ? [secretGuidance] : []),
     `不要调用项目或用户配置中发现的 CommHub/MCP 工具；跨 agent 显式派发由 agent-node wrapper 在进入 Grok 前处理。`,
     `当前任务 ID 是 ${currentTaskId}。`,
     `请直接完成任务，不要只回复“收到”。`,
@@ -6310,7 +7384,7 @@ async function processWithGrokCopresence(
     const result = await session.submit({
       taskId: effectiveTaskId,
       from,
-      text: task,
+      text: prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint()),
       timeoutMs: grokCopresenceTimeoutMs(),
       onSubmitted: evidence?.submitted,
       onConsumed: evidence?.consumed,
@@ -6705,6 +7779,7 @@ function think(
   steerIfExternalTurn = false,
   evidence?: TaskRuntimeEvidenceReporter,
   trackReceipt = true,
+  stopTurn?: UserStoppedTurn,
 ): Promise<string> {
   if (configApplyDraining) {
     // Don't accept new work during a restart drain. The error string
@@ -6724,7 +7799,9 @@ function think(
     // #142 — track in-flight task count for per-agent telemetry. thinkQueue
     // serializes so the counter is mostly 0 or 1, but the increment/decrement
     // pattern is still correct under future concurrency changes.
+    preStartRuntimePhase = false;
     incrementInFlight();
+    if (stopTurn) activeStopTurns.add(stopTurn);
     try {
       if (RUNTIME === "codex") {
         // #141 Phase 1.3 — opt-in to direct app-server stdio.
@@ -6749,16 +7826,19 @@ function think(
       }
       if (RUNTIME === "opencode") {
         // #1879 ③ —— 把 taskId 带进去，排队项才有归属。
+        task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
         return await processWithOpencode(task, from, images, evidence, taskId);
       }
       if (RUNTIME === "pi") {
         return await processWithPi(task, from, images, evidence);
       }
       if (RUNTIME === "codex-app-server") {
+        task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
         return await processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt);
       }
       return await processWithClaude(task, from, images, evidence);
     } finally {
+      if (stopTurn) activeStopTurns.delete(stopTurn);
       if (prev !== undefined) process.env.CURRENT_TASK_ID = prev; else delete process.env.CURRENT_TASK_ID;
       decrementInFlight();
     }
@@ -6770,8 +7850,11 @@ function think(
   // its own process environment and task identity is carried in the prompt.
   if (RUNTIME === "codex-app-server") {
     incrementInFlight();
-    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt)
+    if (stopTurn) activeStopTurns.add(stopTurn);
+    task = prependConfiguredSecretKeysHint(task, persistentSecretKeysHint.nextHint());
+    return processWithCodexAppServer(task, from, taskId, steerIfExternalTurn, evidence, trackReceipt, stopTurn)
       .finally(() => {
+        if (stopTurn) activeStopTurns.delete(stopTurn);
         decrementInFlight();
       });
   }
@@ -6780,54 +7863,107 @@ function think(
   return next;
 }
 
-/** #222/#365 cross-host attachment resolution. For each attachment, prefer file_id
- *  (fetch via hub /api/files/<id>, cache locally, hand temp path
- *  to LLM); fall back to host-local `path` for single-host setups.
- *  Drops attachments that fail to resolve (with warn) so a partial
- *  failure doesn't crash the whole message processing path.
- *  Structured multimodal lanes receive images only. Read-path lanes
- *  (Codex app-server and OpenCode) may receive any authenticated Hub
- *  file_id, but never a sender-local path. */
-async function extractRuntimeAttachmentPaths(msg: any): Promise<string[]> {
-  const meta = msg?.meta || (() => {
-    try { return msg?.meta_json ? JSON.parse(msg.meta_json) : null; } catch { return null; }
-  })();
-  const attachments = Array.isArray(meta?.attachments) ? meta.attachments : [];
-  const attachmentDescriptors = attachments.filter(
-    (a: any) =>
-      a && typeof a === "object" &&
-      (typeof a.file_id === "string" || typeof a.path === "string"),
-  );
-  if (attachmentDescriptors.length === 0) return [];
+function parseTaskMeta(msg: any): Record<string, unknown> | null {
+  if (msg?.meta && typeof msg.meta === "object" && !Array.isArray(msg.meta)) {
+    return msg.meta as Record<string, unknown>;
+  }
+  if (typeof msg?.meta_json === "string" && msg.meta_json) {
+    try {
+      const parsed = JSON.parse(msg.meta_json);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch { /* ignore malformed meta_json */ }
+  }
+  return null;
+}
+
+function collectInboundAttachmentDescriptors(meta: Record<string, unknown> | null): any[] {
+  return mergeInboundAttachmentDescriptors(meta, NODE_ID);
+}
+
+/** #222/#365/#6012 attachment resolution. Prefers controlled local `.anet/local-attachments/`
+ *  direct disk read (zero Hub/S3 round-trip, supports >12 MiB & local_only), then `file_id`
+ *  via Hub `/api/files/<id>`, then trusted host-local `path`. Drops attachments that fail to
+ *  resolve (with sanitized warn, never exposing host absolute paths) so a partial failure
+ *  doesn't crash the turn. */
+async function resolveAttachmentDescriptorsList(
+  descriptors: readonly any[],
+  trustedLocalAttachmentSender = false,
+): Promise<string[]> {
+  if (descriptors.length === 0) return [];
   const { resolveAttachmentToLocalPath } = await import("./runtime/fetch-attachment.js");
   // Cache lives under the user's home, keyed by alias — mirrors
   // ~/.anet/deleted root chosen by RFC-027 D7 (host-level scope, not
   // per-cwd, so a node started from a different cwd still hits the
   // same cache). chmod 700 + chmod 600 enforced in fetch-attachment.ts.
   const cacheDir = join(home, ".anet", "cache", "attachments", ALIAS || "default");
-  const resolvableAttachments = attachmentDescriptorsForRuntime(RUNTIME, attachmentDescriptors);
-  if (resolvableAttachments.length !== attachmentDescriptors.length) {
-    warn(`[attachment] refused ${attachmentDescriptors.length - resolvableAttachments.length} unsupported or sender-local attachment(s) for ${RUNTIME}; preserving text-only references`);
-  }
+  const projectDir = process.cwd();
   const resolved: string[] = [];
-  for (const a of resolvableAttachments) {
+  for (const a of descriptors) {
     try {
       const r = await resolveAttachmentToLocalPath(a, {
         hubUrl: COMMHUB_URL,
         authToken: AUTH_TOKEN,
         cacheDir,
+        projectDir,
+        nodeId: NODE_ID || undefined,
+        trustedLocalAttachmentSender,
       });
       if (r.ok) {
-        log(`[attachment] resolved file_id=${a.file_id || "(none)"} → ${r.localPath} (${r.cached ? "cache hit" : "fetched"} ${r.bytes}B)`);
+        const via = r.source === "local" ? "local direct" : r.cached ? "cache hit" : "fetched";
+        log(`[attachment] resolved file_id=${a.file_id || "(local)"} (${via} ${r.bytes}B)`);
         resolved.push(r.localPath);
       } else {
-        warn(`[attachment] resolve failed (code=${r.code}): ${r.error} — preserving text-only task (file_id=${a.file_id || "?"} path=${a.path || "?"})`);
+        // #6012 — Never log raw host absolute paths in warnings.
+        warn(`[attachment] resolve failed (code=${r.code}): ${r.error} — preserving text-only task (file_id=${a.file_id || "?"} local_rel=${typeof a.local_rel_path === "string" ? "present" : "none"})`);
       }
     } catch (error) {
       warn(`[attachment] unexpected resolver failure: ${error instanceof Error ? error.message : String(error)} — preserving text-only task`);
     }
   }
   return resolved;
+}
+
+async function extractRuntimeAttachmentPaths(msg: any): Promise<string[]> {
+  const meta = parseTaskMeta(msg);
+  const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
+  if (attachmentDescriptors.length === 0) return [];
+  const resolvableAttachments = attachmentDescriptorsForRuntime(RUNTIME, attachmentDescriptors);
+  if (resolvableAttachments.length !== attachmentDescriptors.length) {
+    const extraLocalCount = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors).length;
+    const dropped = attachmentDescriptors.length - resolvableAttachments.length - extraLocalCount;
+    if (dropped > 0) {
+      warn(`[attachment] refused ${dropped} unsupported or sender-local attachment(s) for ${RUNTIME}; preserving text-only references`);
+    }
+  }
+  const hasLocalRel = resolvableAttachments.some(
+    (a) => typeof a?.local_rel_path === "string" && a.local_rel_path.length > 0,
+  );
+  const hubSupportsSenderIsNodeOwner = hasLocalRel
+    ? await probeHubSupportsSenderIsNodeOwner()
+    : false;
+  return await resolveAttachmentDescriptorsList(
+    resolvableAttachments,
+    isTrustedInboundLocalOwnerMessage(msg, hubSupportsSenderIsNodeOwner),
+  );
+}
+
+async function extractExtraLocalAttachmentPaths(msg: any): Promise<string[]> {
+  const meta = parseTaskMeta(msg);
+  const attachmentDescriptors = collectInboundAttachmentDescriptors(meta);
+  if (attachmentDescriptors.length === 0) return [];
+  const extras = extraLocalFileAttachmentsForRuntime(RUNTIME, attachmentDescriptors);
+  const hasLocalRel = extras.some(
+    (a) => typeof a?.local_rel_path === "string" && a.local_rel_path.length > 0,
+  );
+  const hubSupportsSenderIsNodeOwner = hasLocalRel
+    ? await probeHubSupportsSenderIsNodeOwner()
+    : false;
+  return await resolveAttachmentDescriptorsList(
+    extras,
+    isTrustedInboundLocalOwnerMessage(msg, hubSupportsSenderIsNodeOwner),
+  );
 }
 
 // #1930 — codex FIFO rows that were acked on the Hub while they waited.
@@ -6877,7 +8013,20 @@ async function processTask(
   log(`→ processing [${RUNTIME}]${images?.length ? ` +${images.length} image(s)` : ""}${taskLogSuffix}`);
   // #668 — 上报的正文必须和 tasks.content 全字相等，hub 才会把这行标成 running
   // 并写 started_at。200 字预览对不上长任务。
+  if (activeTurnDepth === 0 && fileConfig.role !== "host_supervisor") {
+    const activeTurnDir = nodeSecretsDir || NODE_DIR;
+    if (activeTurnDir) {
+      markActiveTurnStarted(activeTurnDir, {
+        runtime: RUNTIME,
+        nodeId: fileConfig.node_id ? String(fileConfig.node_id) : undefined,
+        warn,
+      });
+    }
+  }
   activeTurnDepth++;
+  suppressActiveTurnRetries = false;
+  const turnStartedAt = Date.now();
+  localStreamBus.emit("turn_state", { state: "started" }, taskId);
   activeTurnTask = hubStatusTask(runtimeTask); // board668-inflight-task
   await reportStatus("working", activeTurnTask).catch(() => {});
 
@@ -6915,9 +8064,23 @@ async function processTask(
   let grokFailureCode: string | null = null;
   let grokFailureSubcode: string | null = null;
   let runtimeFailureCode: string | null = null;
+  const remoteStage = createTaskRemoteStageReporter({
+    taskId,
+    knownSecrets: [AUTH_TOKEN, fileConfig.token, globalConfig.token],
+    isUnsupported: () => hubRemoteStageUnsupported,
+    onUnsupported: () => { hubRemoteStageUnsupported = true; },
+    send: (payload) => postTaskStageToHub({
+      commhubUrl: COMMHUB_URL,
+      authToken: AUTH_TOKEN || undefined,
+      payload,
+    }),
+    debug,
+  });
   const runtimeEvidence = createTaskRuntimeEvidenceReporter({
     taskId,
     reportActivity: (exactTaskId, context) => callCommHub("mark_tasks_consumed", taskActivityPayload(exactTaskId, context), 0),
+    reportStage: (update) => remoteStage.report(update),
+    disposeStage: () => remoteStage.dispose(),
     report: (level, exactTaskId, context) => {
       commhubCompensation?.recordLifecycle(exactTaskId, level);
       return callCommHub(
@@ -6936,13 +8099,20 @@ async function processTask(
     },
     debug,
   });
+  const stopTurn = new UserStoppedTurn(taskId);
+  let wasInterrupted = false;
   try {
     // Every inbound network task must be visible in the shared Grok TUI. A2
     // delegation is intentionally human-only, so the legacy network-side
     // wrapper is skipped for copresence and remains unchanged elsewhere.
     text = (GROK_COPRESENCE ? null : await tryHandleExplicitDelegation(augmentedTask, from, taskId))
-      || await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected);
+      || await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, stopTurn);
   } catch (err: any) {
+    const stopped = await stopTurn.reply(err);
+    if (stopped) {
+      wasInterrupted = true;
+      return stopped;
+    }
     // #2028 —— 保留结构化失败码：重放门按码判断，不靠被压平后的回复文本。
     runtimeFailureCode = typeof err?.code === "string" ? err.code : null;
     if (err?.code === "codex_task_skipped") {
@@ -6969,9 +8139,25 @@ async function processTask(
     error(`✗ ${err.message}`);
     }
   } finally {
+    runtimeEvidence.dispose?.();
+    const finalTurnState = wasInterrupted ? "interrupted" : failed ? "failed" : "completed";
+    localStreamBus.emit("turn_state", { state: finalTurnState, duration_ms: Date.now() - turnStartedAt }, taskId);
+    suppressActiveTurnRetries = false;
     activeTurnDepth = Math.max(0, activeTurnDepth - 1);
     if (activeTurnDepth === 0) {
       activeTurnTask = null;
+      if (fileConfig.role !== "host_supervisor") {
+        const activeTurnDir = nodeSecretsDir || NODE_DIR;
+        if (activeTurnDir) clearActiveTurnMarker(activeTurnDir, undefined, warn);
+      }
+      if (hotSecretsController?.hasPending()) {
+        const flushed = await hotSecretsController.flushPendingOnIdle().catch(() => false);
+        if (flushed && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
+          await import('./runtime/vault-grants.js')
+            .then(({ flushPendingVaultGrantAcks }) => flushPendingVaultGrantAcks({ callCommHub, networkId: NETWORK_ID, nodeId: NODE_ID, warn }))
+            .catch(() => {});
+        }
+      }
       await reportStatus("idle").catch(() => {});
     } else if (activeTurnTask) {
       await reportStatus("working", activeTurnTask).catch(() => {});
@@ -7019,8 +8205,9 @@ async function processTask(
       `[vendor-retry] transient error detected, retrying in ${backoff}ms (attempt ${retryAttempt}/${VENDOR_RETRY_PROFILE.maxRetries})`,
     );
     await new Promise((r) => setTimeout(r, backoff));
+    const retryStopTurn = new UserStoppedTurn(taskId);
     try {
-      const retried = await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected);
+      const retried = await think(augmentedTask, from, taskId, images, steerIfExternalTurn, runtimeEvidence, receiptExpected, retryStopTurn);
       text = retried;
       runtimeFailureCode = null;
       failed = false;
@@ -7043,6 +8230,8 @@ async function processTask(
         }
       }
     } catch (err: any) {
+      const stopped = await retryStopTurn.reply(err);
+      if (stopped) return stopped;
       // #2028 —— 重试也失败时同样保留结构化码，后续循环判定/诊断都用它。
       runtimeFailureCode = typeof err?.code === "string" ? err.code : runtimeFailureCode;
       text = runtimeErrorReplyText(RUNTIME, err);
@@ -7193,8 +8382,83 @@ async function ackAndRecordConsumed(msg: any, label: string): Promise<void> {
 // 串行 lane 会被正在跑的回合占住（await 整个 model turn），于是 interrupt 要等回合
 // 跑完才被取到 → interrupted:false（没东西可停了）。这里抽出来，让 SSE 侧在
 // 收到 control 事件时立刻并发调用，不等回合结束。
+/** #5332 / #5995 — Hub control=interrupt 与本机 IPC interrupt/stop 共用的底层打断执行器。 */
+async function executeTurnInterrupt(mode: "interrupt" | "stop" = "interrupt"): Promise<{
+  ok: boolean;
+  interrupted?: boolean;
+  reason?: string;
+  detail?: string;
+}> {
+  if (mode === "stop") {
+    suppressActiveTurnRetries = true;
+  }
+  const claudeAbort = currentClaudeAbort;
+  const codexBridge = RUNTIME === "codex-app-server" ? codexAppServerSessionManager.current()?.bridge : undefined;
+  const codexTurnId = codexBridge?.getActiveTurnId();
+  const turn = activeStopTurns.size === 1 ? activeStopTurns.values().next().value : undefined;
+  const interrupt = async () => RUNTIME === "claude"
+    ? (claudeAbort && !claudeAbort.signal.aborted ? (claudeAbort.abort(userClaudeAbort), { ok: true as const, interrupted: true as const }) : { ok: false as const, interrupted: false as const, reason: "no_active_turn" })
+    : (RUNTIME === "antigravity" || (RUNTIME === "grok" && GROK_EXECUTION_MODE === "acp"))
+    ? cancelActiveAcpTurn()
+    : RUNTIME === "grok" || RUNTIME === "codex"
+    // 这些运行方式没有停止通道：如实说不支持，不借用 OpenCode 的通道去试。
+    ? { ok: false as const, interrupted: false as const, reason: "not_supported" }
+    : RUNTIME === "codex-app-server"
+    ? await (async () => {
+        // #5332 —— codex app-server 协议有 turn/interrupt；没有在飞会话就明确回 no_active_turn
+        if (!codexBridge) return { ok: false as const, interrupted: false as const, reason: "no_active_turn" };
+        return await codexBridge.interruptActiveTurn(codexTurnId);
+      })()
+    : await interruptCurrentTurn({
+      readEndpoint: () => {
+        const ep = readOpenCodeV2CatalogEndpoint(NODE_DIR) ?? readOpenCodeV2CatalogEndpoint(process.cwd());
+        if (ep) return { url: ep.url, authorization: ep.authorization };
+        // No record (never written on Windows): the node's own shared-Server configuration.
+        return sharedServerInterruptEndpoint(fileConfig, (passwordFile) => {
+          assertPrivateFile(passwordFile, "Shared OpenCode Server password file must be a private regular file");
+          return readFileSync(passwordFile, "utf8");
+        });
+      },
+      sessionId: () => opencodeSessionId ?? null,
+    });
+  // For Codex, bind to the runtime-confirmed turn, never a queued task.
+  const owners = RUNTIME === "codex-app-server"
+    ? [...activeStopTurns].filter(candidate => !!codexTurnId && candidate.codexTurnId === codexTurnId)
+    : turn ? [turn] : [];
+  const receipt = Promise.resolve().then(interrupt);
+  const out = owners.length
+    ? (await Promise.all(owners.map(owner => owner.interrupt(() => receipt))))[0]
+    : await receipt;
+  return out;
+}
+
+async function executeLocalControl(mode: "interrupt" | "stop"): Promise<LocalIpcControlResult> {
+  const out = await executeTurnInterrupt(mode);
+  if (out.ok) {
+    return { ok: true, interrupted: Boolean(out.interrupted), reason: null };
+  }
+  const code: LocalIpcErrorCode = out.reason === "not_supported"
+    ? "not_supported"
+    : out.reason === "no_active_turn"
+      ? "no_active_turn"
+      : "internal_error";
+  return {
+    ok: false,
+    interrupted: false,
+    code,
+    reason: out.reason ?? code,
+    error: out.reason ?? "control command failed",
+  };
+}
+
 async function processControlInstruction(msg: any): Promise<void> {
   if (inflightMessageIds.has(msg.id)) return; // 并发路径与串行 fallback 竞态：只处理一次
+  // 已经处理过的 control 行又被取到（串行通道在 ack 生效前就读到了它，或上次 ack 没成功）：
+  // 只补一次 ack，绝不再停一次、再回一条。
+  if (handledControlIds.has(msg.id)) {
+    await ackMessage(msg.id).catch((e: any) => warn(`[control] re-ack failed: ${e?.message ?? e}`));
+    return;
+  }
   inflightMessageIds.add(msg.id);
   try {
     const op = parseControlOp(msg.content);
@@ -7203,14 +8467,9 @@ async function processControlInstruction(msg: any): Promise<void> {
       await ackMessage(msg.id);
       return;
     }
-    const out = await interruptCurrentTurn({
-      readEndpoint: () => {
-        const ep = readOpenCodeV2CatalogEndpoint(NODE_DIR) ?? readOpenCodeV2CatalogEndpoint(process.cwd());
-        return ep ? { url: ep.url, authorization: ep.authorization } : null;
-      },
-      sessionId: () => opencodeSessionId ?? null,
-    });
+    const out = await executeTurnInterrupt("interrupt");
     log(`[control] interrupt → ${JSON.stringify(out)}`);
+    handledControlIds.add(msg.id);
     try {
       await sendReply(
         msg.from_session || "hub",
@@ -7226,6 +8485,18 @@ async function processControlInstruction(msg: any): Promise<void> {
     inflightMessageIds.delete(msg.id);
   }
 }
+
+const handledControlIds = createHandledIds();
+// 停止指令的独立通道：Hub 一通知就取、就处理，所有运行时通用，不排在正在跑的回合后面。
+// 取 100 条、按优先级排（control 行是 high），队列再深也取得到。
+const drainControlNow = createControlLane<any>({
+  fetchInbox: async () => {
+    const result = await callCommHub("get_inbox", { alias: await liveAlias(), limit: 100 });
+    return result?.messages || [];
+  },
+  handle: processControlInstruction,
+  warn,
+});
 
 async function processInbox() {
   // (1) Drain leftovers from previous runs.
@@ -7320,11 +8591,18 @@ async function processInbox() {
         }
       }
       commhubCompensation?.recordLifecycle(logicalTaskId, "delivered");
+      const msgMeta = parseTaskMeta(msg);
+      const taskLocalFileMode = resolveLocalFileMode(msgMeta);
+      if (taskLocalFileMode === "local_only") {
+        taskLocalFileModeByTaskId.set(logicalTaskId, taskLocalFileMode);
+      }
       const images = await extractRuntimeAttachmentPaths(msg);
+      const extraLocalAttachmentPaths = await extractExtraLocalAttachmentPaths(msg);
+      const inboundAttachmentCount = images.length + extraLocalAttachmentPaths.length;
       const inboundLogSuffix = GROK_EXECUTION_MODE === "cli"
         ? ` (${content.length} chars; content withheld)`
         : ` ${content.slice(0, 100)}`;
-      log(`← [${from}] (${msgType}/${msg.priority || "normal"})${images.length ? ` +${images.length} attachment(s)` : ""}${inboundLogSuffix}`);
+      log(`← [${from}] (${msgType}/${msg.priority || "normal"})${inboundAttachmentCount ? ` +${inboundAttachmentCount} attachment(s)` : ""}${inboundLogSuffix}`);
 
       if (msgType === "reply" && from === ALIAS) {
         debug(`leave self reply unacked for channel bridge: ${msg.id.slice(0, 8)}`);
@@ -7409,7 +8687,9 @@ async function processInbox() {
       // (3b) Run the LLM turn.
       const runtimeContent = runtimeNeedsReadableAttachmentPrompt(RUNTIME)
         ? appendReadableAttachmentPaths(content, images)
-        : content;
+        : extraLocalAttachmentPaths.length > 0
+          ? appendReadableAttachmentPaths(content, extraLocalAttachmentPaths)
+          : content;
       // #1930 — let the codex FIFO gate find this row's inbox id when the row
       // reaches the front of the queue (see queuedRowStillPendingOnHub).
       queuedInboxRowByTask.set(logicalTaskId, msg.id);
@@ -7505,7 +8785,9 @@ async function processInbox() {
       }
     } finally {
       inflightMessageIds.delete(msg.id);
-      queuedInboxRowByTask.delete(logicalTaskIdFromInbox(msg));
+      const settledTaskId = logicalTaskIdFromInbox(msg);
+      queuedInboxRowByTask.delete(settledTaskId);
+      taskLocalFileModeByTaskId.delete(settledTaskId);
       // One runtime admission settled: this is a controllable idle boundary
       // for the compensation layer. It still only wakes the existing bridge
       // lane; an active human turn will be steered by that bridge, never forked.
@@ -7785,7 +9067,7 @@ interface FeishuBridgeEnvelope {
 }
 
 function resolveFeishuWorkerPath(): string | null {
-  const here = new URL(".", import.meta.url).pathname;
+  const here = fileURLToPath(new URL(".", import.meta.url));
   const candidates = computeFeishuWorkerCandidates({
     here,
     envOverride: process.env.ANET_FEISHU_WORKER_PATH,
@@ -8312,7 +9594,11 @@ async function processConfigUpdate(): Promise<void> {
         warn(`[config-apply] restart_only ack restarting failed (continuing to exit): ${ackErr?.message || ackErr}`);
       }
       await drainInFlightThink();
-      await closeOpencodeRuntime("config restart_only");
+      await Promise.allSettled([
+        closeOpencodeRuntime("config restart_only"),
+        closeAntigravityWarmRuntime("config restart_only"),
+        closeCodexAppServerOnExit("config restart_only"),
+      ]);
       // 2026-10-31 —— 退出前写**持久标记**：退出码只有 8 bit、语义由接收方解释、且不持久。
       // wrapper 启动时读它，才知道「这次退出是按计划的」。
       writeRestartIntent(NODE_DIR, {
@@ -8388,7 +9674,7 @@ async function processConfigUpdate(): Promise<void> {
     }
 
     const localMode = computeConfigApplyMode(update.patch, {
-      runtime: fileConfig?.runtime,
+      runtime: fileConfig?.runtime ?? (RUNTIME === "antigravity" ? "antigravity-acp" : undefined),
       opencodeGeneration: fileConfig?.opencodeGeneration,
       requestedMode: update.apply_mode,
       hotModelSwitchAvailable: opencodeCopresenceSession?.isRunning === true
@@ -8532,6 +9818,16 @@ async function processConfigUpdate(): Promise<void> {
       // (currentMaxTurns / currentMaxBudget / currentClaudeTimeoutMs /
       // currentCodexTimeoutMs) read this new value on the next call.
       fileConfig = merged;
+      if (update.patch.model !== undefined && RUNTIME === "antigravity") {
+        MODEL = update.patch.model;
+        // Clear prior turn's readback so snapshot never reports the old model
+        // as model_effective while the new model awaits its next turn.
+        agyEffectiveModel = undefined;
+        agyModelSource = undefined;
+        await import("./runtime/antigravity-acp/runtime")
+          .then((m) => m.invalidateAgyWarmSession("hot-model-update"))
+          .catch(() => undefined);
+      }
       applyDaemonExtraPath(fileConfig.daemonExtraPath);
       currentConfigRevision += 1;
       await callCommHub("ack_config_update", {
@@ -8539,7 +9835,8 @@ async function processConfigUpdate(): Promise<void> {
         status: "applied",
         new_revision: currentConfigRevision,
       });
-      log(`[config-apply] HOT applied ${updateId} → revision=${currentConfigRevision}`);
+      log(`[config-apply] HOT applied ${updateId} → revision=${currentConfigRevision}${update.patch.model !== undefined && RUNTIME === "antigravity" ? ` model=${MODEL}` : ""}`);
+      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
       return;
     }
 
@@ -8553,7 +9850,11 @@ async function processConfigUpdate(): Promise<void> {
       warn(`[config-apply] restart ack restarting failed (continuing to exit): ${ackErr?.message || ackErr}`);
     }
     await drainInFlightThink();
-    await closeOpencodeRuntime("config restart");
+    await Promise.allSettled([
+      closeOpencodeRuntime("config restart"),
+      closeAntigravityWarmRuntime("config restart"),
+      closeCodexAppServerOnExit("config restart"),
+    ]);
     writeRestartIntent(NODE_DIR, {
       reason: "apply_restart",
       at: Date.now(),
@@ -8621,11 +9922,16 @@ async function connectSSE() {
   const sseUrl = `${COMMHUB_URL}/events/${encodeURIComponent(ALIAS)}`;
   const ABANDON_AFTER_MS = 60 * 60 * 1_000;  // 1h continuous failure → give up
   let firstConnect = true;
+  sseSelfHeal.startMonitor();
 
   await superviseChild({
     label: "sse",
-    shutdownGate: () => false,  // no in-process shutdown gate for SSE; abandon-after-1h is the bail
+    shutdownGate: () => sseSelfHeal.isStopped(),
     abandonAfterMs: ABANDON_AFTER_MS,
+    // 1h 连续连不上 hub 之后不再永久放弃：降频重连（每 5 分钟一次）。
+    // 放弃重连的节点仍然会上报心跳，Hub 上看着是在线的，但永远收不到新任务；
+    // 降频重连让节点在网络一恢复时自己回来（2026-11-22 主苹果运维 实例）。
+    slowRetryAfterAbandonMs: 5 * 60_000,
     onAbandon: () => error(sseAbandonGuidance(ALIAS, COMMHUB_URL)),
     onRetryWait: (waitMs) => debug(`SSE reconnecting (${(waitMs / 1000).toFixed(1)}s)...`),
     // #2363 —— Hub 重启会让**所有**节点的 SSE 在同一刻断开。±25% 抖动只能把重连
@@ -8634,11 +9940,26 @@ async function connectSSE() {
     // 367 个节点回到 Hub 的平均到达率就从 ~300/秒 降到 ~46/秒，而全量恢复仍在 10 秒内。
     // 后续指数退避（2/4/8/30s）不摊开，Hub 长时间不可用时的重试节奏不变。
     firstRetrySpreadMs: 8_000,
+    // #5986 —— 休眠唤醒 / 网卡恢复 / 心跳反推触发外部 wake 打断退避睡眠，
+    // 保留 0–3s 小抖动防止同网段节点在路由恢复瞬间同时打爆 Hub。
+    wakeController: sseSelfHeal.wakeController,
+    wakeJitterMs: sseSelfHeal.wakeJitterMs,
+    onWake: (reason, wakeWaitMs) => debug(`SSE wake (${reason ?? "external"}, jitter ${(wakeWaitMs / 1000).toFixed(2)}s)...`),
+    onSleepStateChange: (sleeping) => sseSelfHeal.setSleeping(sleeping),
     onError: (err: any) => warn(`SSE error: ${err?.message || err}`),
     runOnce: async (ctrl) => {
+      if (sseSelfHeal.shouldSkipFetchForOffline()) {
+        ctrl.deferNextAttempt(sseSelfHeal.offlineFallbackWaitMs, { interruptible: true });
+        return;
+      }
       debug(`SSE connecting: ${sseUrl}`);
-      const res = await fetch(sseUrl, { headers: buildNodeSseHeaders(AUTH_TOKEN, INSTANCE_ID) });
+      const attempt = sseSelfHeal.beginAttempt();
+      try {
+      const res = await attempt.fetchWithTimeout((signal) =>
+        fetch(sseUrl, { headers: buildNodeSseHeaders(AUTH_TOKEN, INSTANCE_ID), signal }),
+      );
       if (!res.ok || !res.body) {
+        try { await res.body?.cancel(); } catch {}
         if (res.status === 401) {
           if (reloadNodeToken()) {
             warn(`SSE 401: ntok_ 已刷新，正在用 .anet/nodes/${ALIAS}/config.json 里的新 token 重试`);
@@ -8660,7 +9981,7 @@ async function connectSSE() {
       let buffer = "";
       let supersededFrameSeen = false;
       while (!supersededFrameSeen) {
-        const { done, value } = await reader.read();
+        const { done, value } = await attempt.readChunk(reader);
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n"); buffer = lines.pop() || "";
@@ -8683,6 +10004,7 @@ async function connectSSE() {
             }
             if (ev.type === "connected") {
               log("SSE connected");
+              sseSelfHeal.markConnected({ keepaliveMs: ev.keepalive_ms });
               sseSupersede.noteConnected(Date.now());
               // Connection is real — reset backoff + downtime counter.
               ctrl.markStable();
@@ -8691,7 +10013,8 @@ async function connectSSE() {
                 // register so dashboard `sessions` row repopulates immediately
                 // rather than waiting for the 3-min heartbeat.
                 log("re-registering after SSE reconnect");
-                register().catch((e) => warn(`re-register failed: ${e?.message || e}`));
+                reconnectRegister.trigger();
+                teamSkillsSync.triggerWithJitter("sse-reconnect");
               }
               firstConnect = false;
               // Drain rows that may have arrived while SSE was disconnected.
@@ -8703,11 +10026,37 @@ async function connectSSE() {
               // app#225 —— 断线/未连上期间桌面端可能已发起规则文件请求(hub 侧 60s 内
               // 仍 pending,门铃却没人听);连上后补拉一次,没有就是一次空拉。
               processRulesFileRequests(rulesFileDeps())
-                .catch((e: any) => warn(`[rules-file] connect catch-up failed: ${e?.message || e}`));
+                .catch((e: any) => warn(`[rules-file] connect catch-up failed: ${formatSafeErrorSummary(e, { redact: (text) => persistenceRedactor.redactText(text).text })}`));
               if (nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
                 import('./runtime/node-secrets.js').then(({reconcileNodeSecrets})=>reconcileNodeSecrets({
                   callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
+                  onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
                 })).catch(()=>warn('[node-secrets] module unavailable'));
+                if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
+                  import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
+                    callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
+                    hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+                    onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
+                    onSecretChanged: hotSecretsController ? async (info) => {
+                      const act = await hotSecretsController.applyAfterPersist(info);
+                      if (info.key) {
+                        seenVaultSecretKeys.add(info.key);
+                        if (info.action === "put") {
+                          knownRevokedSecretKeys.delete(info.key);
+                          missingRespawnSecretKeys.delete(info.key);
+                        } else if (info.action === "delete") {
+                          knownRevokedSecretKeys.add(info.key);
+                        }
+                      }
+                      return act;
+                    } : undefined,
+                  })).then(() => {
+                    if (vaultSyncBootState && vaultSyncBootState !== "synced") {
+                      vaultSyncBootState = "synced";
+                      void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+                    }
+                  }).catch(()=>warn('[vault-grants] module unavailable'));
+                }
               }
               if (fileConfig.role === "host_supervisor") {
                 import('./runtime/scoped-secrets.js').then(({ reconcileScopedSecrets }) => reconcileScopedSecrets({
@@ -8738,6 +10087,7 @@ async function connectSSE() {
                       callCommHub,
                       workDir: process.cwd(),
                       hubUrl: COMMHUB_URL,
+                      providerScope: { alias: ALIAS, networkId: NETWORK_ID, daemonId: NODE_ID },
                       log: (m: string) => log(m),
                       warn: (m: string) => warn(m),
                       serializeEnvLocal: serializeEnvLocalDaemon,
@@ -8817,19 +10167,14 @@ async function connectSSE() {
                 scheduleWorkInboxDrain();
                 // 但串行 work lane 会被正在跑的回合占住，interrupt 要等回合跑完才被处理 →
                 // interrupted:false。所以这里**并发**取一次 control 行立刻打断，不等回合结束。
-                void (async () => {
-                  try {
-                    const rows = await getInbox();
-                    const ctrl = rows.find((m: { type?: string }) => (m.type || "task") === "control");
-                    if (ctrl) await processControlInstruction(ctrl);
-                  } catch (e: any) {
-                    warn(`[control] concurrent drain failed: ${e?.message || e}`);
-                  }
-                })();
+                void drainControlNow();
               }
             } else if (["new_task", "new_message", "broadcast"].includes(ev.type)) {
-              log(`← SSE ${ev.type}`);
+              log(`← SSE ${ev.type}${(ev as any).control ? ` control=${(ev as any).control}` : ""}`);
               scheduleWorkInboxDrain();
+              // 其它运行时（claude / codex-app-server / antigravity / grok）同样如此：
+              // 回合进行中，串行通道被占住，停止指令必须走并发通道才打得到正在跑的回合。
+              if ((ev as any).control) void drainControlNow();
             }
             if (ev.type === "new_reply") {
               log(`← SSE reply from ${ev.from || "?"}${ev.in_reply_to ? ` (task ${ev.in_reply_to.slice(0, 8)})` : ""}`);
@@ -8854,7 +10199,11 @@ async function connectSSE() {
       if (ev.type === "rules_file") {
         log(`[rules-file] doorbell received`);
         processRulesFileRequests(rulesFileDeps())
-          .catch((e: any) => warn(`[rules-file] doorbell handler failed: ${e?.message || e}`));
+          .catch((e: any) => warn(`[rules-file] doorbell handler failed: ${formatSafeErrorSummary(e, { redact: (text) => persistenceRedactor.redactText(text).text })}`));
+      }
+      if (ev.type === "team_skills_updated") {
+        log(`[team-skills] doorbell received`);
+        teamSkillsSync.triggerWithJitter("sse-doorbell");
       }
       if (ev.type === "restart") {
               log(`← SSE restart ${ev.update_id || ""}`);
@@ -8931,6 +10280,7 @@ async function connectSSE() {
                     callCommHub,
                     workDir: process.cwd(),
                     hubUrl: COMMHUB_URL,
+                    providerScope: { alias: ALIAS, networkId: NETWORK_ID, daemonId: NODE_ID },
                     log: (m: string) => log(m),
                     warn: (m: string) => warn(m),
                     serializeEnvLocal: serializeEnvLocalDaemon,
@@ -9002,7 +10352,36 @@ async function connectSSE() {
             if (ev.type === 'node_secrets' && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
               import('./runtime/node-secrets.js').then(({reconcileNodeSecrets})=>reconcileNodeSecrets({
                 callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
+                onSecretChanged: hotSecretsController ? (info) => hotSecretsController.applyAfterPersist(info) : undefined,
               })).catch(()=>warn('[node-secrets] module unavailable'));
+            }
+            if (ev.type === 'secret_grants_sync' && nodeSecretsDir && fileConfig.node_id && fileConfig.network_id) {
+              if (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, 'vault-grants.json'))) {
+                import('./runtime/vault-grants.js').then(({reconcileVaultGrants})=>reconcileVaultGrants({
+                  callCommHub,nodeDir:nodeSecretsDir,nodeId:NODE_ID,networkId:NETWORK_ID,warn,
+                  hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+                  onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
+                  onSecretChanged: hotSecretsController ? async (info) => {
+                    const act = await hotSecretsController.applyAfterPersist(info);
+                    if (info.key) {
+                      seenVaultSecretKeys.add(info.key);
+                      if (info.action === "put") {
+                        knownRevokedSecretKeys.delete(info.key);
+                        missingRespawnSecretKeys.delete(info.key);
+                      } else if (info.action === "delete") {
+                        knownRevokedSecretKeys.add(info.key);
+                      }
+                    }
+                    return act;
+                  } : undefined,
+                })).catch(()=>warn('[vault-grants] module unavailable'));
+              }
+            }
+            if (ev.type === 'node_secrets_reload' && hotSecretsController) {
+              const reloadAction = ev.action === 'delete' ? 'delete' : 'put';
+              const reloadKey = typeof ev.key === 'string' ? ev.key : undefined;
+              hotSecretsController.applyAfterPersist({ action: reloadAction, key: reloadKey })
+                .catch(() => warn('[hot-secrets] reload doorbell failed'));
             }
             if (ev.type === 'scoped_secrets' && fileConfig.role === 'host_supervisor') {
               import('./runtime/scoped-secrets.js').then(({ reconcileScopedSecrets }) => reconcileScopedSecrets({
@@ -9036,11 +10415,64 @@ async function connectSSE() {
                 ).catch((e: any) => warn(`opencode-catalog failed: ${e?.message || e}`));
               }).catch((e: any) => warn(`opencode-catalog import failed: ${e?.message || e}`));
             }
+            if (ev.type === "opencode_v2_provider_request") {
+              const requestId = typeof ev.request_id === "string" ? ev.request_id : "";
+              if (requestId) {
+                log(`← SSE opencode_v2_provider_request ${requestId}`);
+                import("./runtime/opencode-v2-provider-dispatch.js").then(({ handleOpenCodeV2ProviderDoorbell }) => {
+                  handleOpenCodeV2ProviderDoorbell(
+                    { request_id: requestId },
+                    {
+                      hubUrl: COMMHUB_URL,
+                      authToken: AUTH_TOKEN,
+                      selfNodeId: NODE_ID,
+                      selfAlias: ALIAS,
+                      selfRuntime: RUNTIME,
+                      isHostSupervisor: fileConfig.role === "host_supervisor",
+                      nodeWorkDir: NODE_DIR,
+                      cwd: process.cwd(),
+                      networkId: NETWORK_ID || undefined,
+                      liveEnv: fileConfig.role === "host_supervisor" ? undefined : process.env,
+                      log: (m: string) => log(m),
+                      warn: (m: string) => warn(m),
+                      onCatalogRefreshed: (catalog) => {
+                        lastCatalogReport = keepLastCatalog(lastCatalogReport, catalogReport(catalog));
+                        void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+                      },
+                      onClaudeHubProviderChanged: (nextState) => {
+                        if (configFilePath) {
+                          const reloaded = loadJson(configFilePath);
+                          if (reloaded && typeof reloaded === "object") {
+                            fileConfig = { ...fileConfig, ...reloaded };
+                            if (reloaded.env === undefined) delete fileConfig.env;
+                            if (reloaded.hubProvider === undefined) delete fileConfig.hubProvider;
+                          }
+                        }
+                        if (nextState && !opts.model && !process.env.MODEL) {
+                          MODEL = nextState.defaultModel;
+                        }
+                        hotSecretsController?.refreshConfigEnv(
+                          fileConfig.env && typeof fileConfig.env === "object"
+                            ? (fileConfig.env as Record<string, unknown>)
+                            : null,
+                        );
+                        claudeHubProviderState = nextState;
+                        void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+                      },
+                    },
+                  ).catch((e: any) => warn(`[opencode-v2-provider] dispatch failed: ${e?.message || e}`));
+                }).catch((e: any) => warn(`[opencode-v2-provider] import failed: ${e?.message || e}`));
+              }
+            }
           } catch {}
         }
       }
       if (supersededFrameSeen) {
         try { await reader.cancel(); } catch {}
+      }
+      } finally {
+        reconnectRegister.cancel();
+        attempt.dispose();
       }
       // Stream ended cleanly — iteration done. If markStable already
       // fired (the "connected" event arrived at least once), the
@@ -9075,6 +10507,12 @@ const STARTUP_MODEL_LABEL = MODEL
 log(`  model:   ${STARTUP_MODEL_LABEL} ${!MODEL && (RUNTIME === "codex" || RUNTIME === "codex-app-server") ? "(default)" : ""}`);
 log(`  hub:     ${COMMHUB_URL}${AUTH_TOKEN ? " (auth)" : " (no auth!)"}`);
 log(`  instance: ${INSTANCE_ID}`);
+if (RUNTIME === "claude" && fileConfig.role !== "host_supervisor") {
+  const hp = refreshClaudeHubProviderState("startup");
+  if (hp.state) {
+    log(`  [claude-hub-provider] bound id=${hp.state.id} protocol=${hp.state.protocol} baseUrl=${hp.state.baseUrl} model=${hp.state.defaultModel} credential=${hp.state.credentialPresent ? hp.state.credentialSource : "missing"}`);
+  }
+}
 // #214 维度 5 A6 — surface the grok ACP idle-timeout resolution so the
 // operator can see at a glance whether their `flags.grokAcpTimeoutMs`
 // setting actually took effect, or whether the runtime fell back to the
@@ -9257,7 +10695,40 @@ if (RUNTIME === "codex" || RUNTIME === "codex-app-server") {
     warn(`[codex] shared-login check skipped: ${e?.message || e}`);
   }
 }
-await register();
+// #6000 — Startup registration retries transient network/proxy/5xx/429 errors
+// with capped exponential backoff while keeping permanent 401/403 and required
+// schema (-32602) rejections fast-fail. Temporary signal handlers allow clean
+// shutdown before the main shutdown handler is installed further below.
+const startupRegisterAbort = new AbortController();
+const onStartupRegisterSignal = (sig: NodeJS.Signals) => {
+  warn(`[register] received ${sig} during startup registration; exiting cleanly`);
+  startupRegisterAbort.abort();
+};
+process.on("SIGINT", onStartupRegisterSignal);
+process.on("SIGTERM", onStartupRegisterSignal);
+process.on("SIGHUP", onStartupRegisterSignal);
+let startupRegisterResult;
+startupRegisterSignal = startupRegisterAbort.signal;
+try {
+  startupRegisterResult = await registerWithStartupRetry({
+    register: async () => {
+      return await register();
+    },
+    signal: startupRegisterAbort.signal,
+    log,
+    warn,
+    redact: (text) => persistenceRedactor.redactText(text).text,
+  });
+} finally {
+  startupRegisterSignal = undefined;
+  process.off("SIGINT", onStartupRegisterSignal);
+  process.off("SIGTERM", onStartupRegisterSignal);
+  process.off("SIGHUP", onStartupRegisterSignal);
+}
+if (!startupRegisterResult.ok) {
+  instanceLock?.release();
+  process.exit(0);
+}
 log("已注册到 CommHub");
 // Independent explicit directory/fork previews; directory-only never probes or
 // starts a launcher. Ordinary daemons do not poll either source queue.
@@ -9311,6 +10782,146 @@ if (Object.keys(sourceLanes).length > 0
     // 它们恰恰是「看起来一切正常，但归因是错的」那几格。
     warn(`[anet] restart-intent ${plannedRestart.verdict}: ${plannedRestart.note}`);
   }
+}
+
+// P1 ③ / ④b — Reclaim any surviving orphan resident child (`opencode serve` /
+// owned `codex app-server`) from a prior SIGKILLed boot, send initial
+// report_status (for transport & launcher_secrets_delegated topology), and
+// perform a time-bounded pre-start vault-grants sync BEFORE starting ANY
+// resident runtime subprocess (`codex app-server` / receipt recovery /
+// `sideThreads` / `opencode serve`) or draining tasks.
+if (fileConfig.role !== "host_supervisor") {
+  const managedChildDir = nodeSecretsDir || NODE_DIR;
+  if (managedChildDir) {
+    const tOrphan = Date.now();
+    log("[startup] checking prior-boot orphan managed children...");
+    await reclaimOrphanManagedChildren(managedChildDir, {
+      nodeId: fileConfig.node_id ? String(fileConfig.node_id) : undefined,
+      log,
+      warn,
+    }).catch((e: any) => {
+      warn(`[managed-children] startup orphan check failed: ${e?.message || e}`);
+    });
+    // Clean any stale `opencode-attach.sh` / `opencode-attach.sh.tmp-*` from a prior crashed
+    // boot BEFORE `report_status` and `preStartSyncVaultGrants` (also covers nodes switched away
+    // from OpenCode to another runtime; never touches borrowed V1 or live-owner scripts).
+    cleanupStaleAttachScripts(managedChildDir, {
+      skip: Boolean(opencodeBorrowedCli || (fileConfig as any).opencodeBorrowedV1),
+      log,
+      warn,
+    });
+    log(`[startup] orphan managed child check done (${Date.now() - tOrphan}ms; live_orphans=${countLiveOrphanManagedChildren(managedChildDir, undefined, undefined, undefined, { scanProcForLegacyAttach: shouldScanProcForLegacyAttach(managedChildDir) })})`);
+  }
+}
+{
+  const tReport = Date.now();
+  let initialReportTimedOut = false;
+  log("[startup] waiting for initial report_status (timeout=2000ms)...");
+  agyQuotaPendingInitialPush = false;
+  await Promise.race([
+    reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`)),
+    new Promise<void>((resolve) => {
+      const t = setTimeout(() => {
+        initialReportTimedOut = true;
+        resolve();
+      }, 2_000);
+      t.unref?.();
+    }),
+  ]);
+  log(`[startup] initial report_status ${initialReportTimedOut ? "timed out (continuing)" : "completed"} (${Date.now() - tReport}ms)`);
+  agyQuotaInitialReportReady = true;
+  if (agyQuotaPendingInitialPush) {
+    agyQuotaPendingInitialPush = false;
+    void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+  }
+}
+if (
+  nodeSecretsDir
+  && fileConfig.node_id
+  && fileConfig.network_id
+  && fileConfig.role !== "host_supervisor"
+  && (!isExternalSecretServer() || existsSync(join(nodeSecretsDir, "vault-grants.json")))
+) {
+  const prestartTimeoutMs = Number(process.env.ANET_PRESTART_VAULT_SYNC_TIMEOUT_MS);
+  const effectivePrestartTimeoutMs = Number.isFinite(prestartTimeoutMs) && prestartTimeoutMs > 0 ? prestartTimeoutMs : 4_000;
+  const tPrestart = Date.now();
+  log(`[startup] waiting for pre-start vault-grants sync (timeout=${effectivePrestartTimeoutMs}ms)...`);
+  const recordPrestartSecretState = (info: { action: "put" | "delete"; key?: string }) => {
+    if (!info.key) return;
+    seenVaultSecretKeys.add(info.key);
+    if (info.action === "put") {
+      knownRevokedSecretKeys.delete(info.key);
+      missingRespawnSecretKeys.delete(info.key);
+    } else if (info.action === "delete") {
+      knownRevokedSecretKeys.add(info.key);
+      if (!process.env[info.key]) {
+        prestartSecretRevoked = true;
+        const cfgEnv = fileConfig.env && typeof fileConfig.env === "object" ? fileConfig.env as Record<string, unknown> : null;
+        if (cfgEnv) {
+          for (const val of Object.values(cfgEnv)) {
+            if (val && typeof val === "object" && (val as { _envRef?: unknown })._envRef === info.key) {
+              missingRespawnSecretKeys.add(info.key);
+            }
+          }
+        }
+      }
+    }
+  };
+  try {
+    const { preStartSyncVaultGrants } = await import("./runtime/vault-grants.js");
+    const outcome = await preStartSyncVaultGrants({
+      callCommHub,
+      nodeDir: nodeSecretsDir,
+      nodeId: NODE_ID,
+      networkId: NETWORK_ID,
+      warn,
+      timeoutMs: effectivePrestartTimeoutMs,
+      hasLiveOrphanChild: () => countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+      onRevokedEnvNames: applyHubAuthoritativeRevokedKeys,
+      onSecretChanged: hotSecretsController
+        ? async (info) => {
+            // Repro JA/JB: Once pre-start phase ends (timeout or any runtime spawn begins),
+            // NEVER report pre-start `hot_applied`; fall back to live `applyAfterPersist`.
+            const act = preStartRuntimePhase
+              ? await hotSecretsController.applyBeforeRuntimeStart(info, {
+                  liveOrphanChildren: countLiveOrphanManagedChildren(nodeSecretsDir || NODE_DIR) > 0,
+                })
+              : await hotSecretsController.applyAfterPersist(info);
+            recordPrestartSecretState(info);
+            return act;
+          }
+        : undefined,
+      onSecretChangedAfterTimeout: hotSecretsController
+        ? async (info) => {
+            const act = await hotSecretsController.applyAfterPersist(info);
+            recordPrestartSecretState(info);
+            return act;
+          }
+        : undefined,
+    });
+    log(`[startup] pre-start vault-grants sync finished: outcome=${outcome} (${Date.now() - tPrestart}ms)`);
+    if (RUNTIME === "claude") {
+      refreshClaudeHubProviderState("prestart-vault-sync");
+    }
+    vaultSyncBootState = outcome === "synced"
+      ? "synced"
+      : outcome === "timeout"
+        ? "timeout_fallback"
+        : outcome === "unreachable"
+          ? "offline_fallback"
+          : null;
+    if (vaultSyncBootState !== null || prestartSecretRevoked) {
+      void reportStatus("idle").catch(() => {});
+    }
+  } catch {
+    vaultSyncBootState = "offline_fallback";
+    warn(`[vault-grants] pre-start sync unavailable (${Date.now() - tPrestart}ms); booting with existing disk grants`);
+    void reportStatus("idle").catch(() => {});
+  } finally {
+    preStartRuntimePhase = false;
+  }
+} else {
+  preStartRuntimePhase = false;
 }
 
 // Subscribe before the human TUI starts. Lazy-on-first-task attachment can
@@ -9473,6 +11084,8 @@ if (sideThreadsEnabled) {
         commhubMcpUrl: `${COMMHUB_URL.replace(/\/+$/, "")}/mcp`,
         commhubToken: AUTH_TOKEN || undefined,
         codexHome: NODE_CODEX_HOME,
+        nodeDir: nodeSecretsDir || NODE_DIR,
+        onOwnedProcSpawned: (proc) => trackCodexOwnedProc(proc),
         startGate: ownedSpawnStartGate(),
         log: (message) => log(`[side-thread-owned] ${message}`),
         warn: (message) => warn(`[side-thread-owned] ${message}`),
@@ -9503,7 +11116,12 @@ if (sideThreadsEnabled) {
       };
       warn(`[side-thread] startup failed closed: ${startupError?.message || startupError}`);
     } finally {
-      restoreStatusAfterStartGate(prevStatus);
+      // Publish newly enabled side_thread_capability immediately instead of waiting
+      // up to STATUS_HEARTBEAT_MS (3m) for the next periodic heartbeat when the
+      // start gate did not already trigger a status restore report.
+      if (!restoreStatusAfterStartGate(prevStatus) && sideThreadCapabilitySnapshot.supported === true) {
+        void reportStatus(lastReportedStatus.status, lastReportedStatus.task).catch(() => {});
+      }
     }
   }
 }
@@ -9525,14 +11143,6 @@ try {
 scheduleWorkInboxDrain();
 scheduleInformationalInboxDrain();
 commhubCompensation?.trigger("startup");
-// RFC-024 — fire a reportStatus immediately on startup so the
-// config_snapshot reaches the hub right after register(), instead of
-// waiting up to 3 minutes for the periodic timer below to fire. Hub
-// uses the snapshot to finalize pending restart-required updates via
-// `finalizePendingMatchingUpdates` — without this immediate post-
-// register report, dashboard would see `restarting` for up to 3min
-// after a restart instead of ✓ within a few seconds.
-reportStatus("idle").catch((e: any) => warn(`initial reportStatus failed: ${e?.message || e}`));
 
 // #3095 —— 启动时扫「上次进程没等到结果的」记录。
 //
@@ -9564,11 +11174,16 @@ async function recoverLateResult(rec: { sessionId: string; turnId: string }): Pr
 {
   const { records, corrupted } = listLateReplyRecords(NODE_DIR);
   if (corrupted > 0) warn(`[late-reply] dropped ${corrupted} corrupted pending record(s)`);
-  if (records.length > 0) {
-    log(`[late-reply] ${records.length} pending record(s) at startup — notifying senders`);
+  // 过期记录（> 24h 或没有时间）直接删，不补发：隔了几天的「迟到结果」对发送方没有用。
+  const stale = records.filter(r => isStaleLateReplyRecord(r));
+  for (const rec of stale) clearLateReplyRecord(NODE_DIR, rec.taskId);
+  if (stale.length > 0) log(`[late-reply] dropped ${stale.length} stale pending record(s) older than 24h (not notified)`);
+  const fresh = records.filter(r => !isStaleLateReplyRecord(r));
+  if (fresh.length > 0) {
+    log(`[late-reply] ${fresh.length} pending record(s) at startup — notifying senders`);
     // 放到后台，绝不阻塞启动（注册/心跳优先）。
     setTimeout(() => {
-      for (const rec of records) {
+      for (const rec of fresh) {
         void (async () => {
           // 阶段二：共享 opencode server 仍持有历史时，把那一轮的结果读回来。
           const recovered = await recoverLateResult(rec);
@@ -9795,19 +11410,27 @@ if (RUNTIME === "codex" || RUNTIME === "grok" || RUNTIME === "codex-app-server")
 }
 
 let shuttingDown = false;
+const shutdownAbort = new AbortController();
 const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
+  shutdownAbort.abort();
+  sseSelfHeal.stop();
+  reconnectRegister.cancel();
   codexWatchdogStopping = true;
   ownerScheduleConsumer?.stop();
   stopRulesFilePolling();
+  teamSkillsSync.stop();
+  await localIpcServer?.stop().catch(() => {});
   sideThreadNodeRuntime?.close();
-  sideThreadOwnedSession?.client.close();
-  sideThreadOwnedSession?.proc?.kill("SIGTERM");
   log("shutting down...");
   await sourceForkWorker?.stop();
   await import('./runtime/daemon-provider-login.js').then(m => m.closeProviderLogins()).catch(() => {});
-  await closeOpencodeRuntime("signal shutdown");
+  await Promise.allSettled([
+    closeOpencodeRuntime("signal shutdown"),
+    closeAntigravityWarmRuntime("signal shutdown"),
+    closeCodexAppServerOnExit("signal shutdown"),
+  ]);
   await grokCopresenceRuntimeSession?.close().catch((e: any) => {
     warn(`[grok-copresence] close failed: ${e?.message || e}`);
   });
@@ -9836,6 +11459,7 @@ const shutdown = async () => {
   try { await loopsHttpServerHandle?.close(); } catch { /* already closed */ }
   commhubCompensation?.stop();
   await reportStatus("offline").catch(() => {});
+  instanceLock?.release();
   process.exit(0);
 };
 process.on("SIGINT", shutdown);
@@ -9848,9 +11472,26 @@ if (RUNTIME === "opencode" && opencodeMode === "copresence") {
   try {
     await ensureOpencodeCopresenceRuntime();
     if (fileConfig.sourceDelivery) {
-      await register(); // authenticated real child registration, not self-asserted health
-      const { publishSourceResumeHealth } = await import("./runtime/source-resume-launcher");
-      publishSourceResumeHealth(configFilePath, process.env.ANET_SOURCE_RESUME_NONCE!, opencodeSessionId!);
+      let copresenceRegisterResult;
+      startupRegisterSignal = shutdownAbort.signal;
+      try {
+        copresenceRegisterResult = await registerWithStartupRetry({
+          register: async () => {
+            return await register(); // authenticated real child registration, not self-asserted health
+          },
+          signal: shutdownAbort.signal,
+          isShuttingDown: () => shuttingDown,
+          log,
+          warn,
+          redact: (text) => persistenceRedactor.redactText(text).text,
+        });
+      } finally {
+        startupRegisterSignal = undefined;
+      }
+      if (copresenceRegisterResult.ok) {
+        const { publishSourceResumeHealth } = await import("./runtime/source-resume-launcher");
+        publishSourceResumeHealth(configFilePath, process.env.ANET_SOURCE_RESUME_NONCE!, opencodeSessionId!);
+      }
     }
   } catch (error: any) {
     console.error(`[${ALIAS}] OpenCode copresence startup failed: ${error?.message ?? error}`);
@@ -9858,9 +11499,11 @@ if (RUNTIME === "opencode" && opencodeMode === "copresence") {
     process.exit(1);
   }
 }
-for (const channel of TELEGRAM_CHANNELS) connectTelegram(channel);
-for (const channel of FEISHU_CHANNELS) void connectFeishu(channel);
-connectSSE();
+if (!shuttingDown) {
+  for (const channel of TELEGRAM_CHANNELS) connectTelegram(channel);
+  for (const channel of FEISHU_CHANNELS) void connectFeishu(channel);
+  connectSSE();
+}
 
 // #246 — opt-in telegram plugin watchdog. Reads
 // `fileConfig.telegram.watchdog === true` (default false). When enabled,

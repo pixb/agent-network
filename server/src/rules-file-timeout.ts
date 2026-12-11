@@ -1,4 +1,5 @@
 import { db } from "./db.js";
+import { notifyRulesFileResult } from "./rules-file-waiter.js";
 
 export type RulesFileTimeoutReason = "not_pulled" | "pulled_no_ack" | "not_capable";
 
@@ -10,7 +11,7 @@ export function rulesFileTimeoutReason(pulledAt: number | null, capable: number 
 
 /** Called only at existing expiry sites; introduces no timer or threshold. */
 export function expireRulesFileRequest(requestId: string, now: number, error: string): number {
-  return db.transaction(() => {
+  const changed = db.transaction(() => {
     const row = db.get<{ node_id: string; network_id: string; op: string; pulled_at: number | null }>(
       "SELECT node_id, network_id, op, pulled_at FROM node_rules_requests WHERE request_id = ?1 AND status IN ('pending', 'in_progress')", requestId,
     );
@@ -24,10 +25,22 @@ export function expireRulesFileRequest(requestId: string, now: number, error: st
             (SELECT alias FROM nodes WHERE node_id = ?2 AND network_id = ?1)) ORDER BY updated_at DESC LIMIT 1`, row.network_id, row.node_id,
         );
       reason = rulesFileTimeoutReason(row.pulled_at, session?.rules_file_capable ?? null);
+    } else if (row.op === "skill_install" || row.op === "skill_uninstall") {
+      const session = row.node_id.startsWith("session:")
+        ? db.get<{ skills_capable: number | null }>("SELECT skills_capable FROM sessions WHERE network_id = ?1 AND alias = ?2 ORDER BY updated_at DESC LIMIT 1", row.network_id, row.node_id.slice(8))
+        : db.get<{ skills_capable: number | null }>(
+          `SELECT skills_capable FROM sessions WHERE network_id = ?1 AND (node_id = ?2 OR alias =
+            (SELECT alias FROM nodes WHERE node_id = ?2 AND network_id = ?1)) ORDER BY updated_at DESC LIMIT 1`, row.network_id, row.node_id,
+        );
+      reason = rulesFileTimeoutReason(row.pulled_at, session?.skills_capable ?? null);
     }
     return db.run(
       "UPDATE node_rules_requests SET status = 'timeout', acked_at = ?1, error = ?2, timeout_reason = ?3 WHERE request_id = ?4 AND status IN ('pending', 'in_progress')",
       [now, error, reason, requestId],
     ).changes ?? 0;
   });
+  if (changed > 0) {
+    notifyRulesFileResult(requestId);
+  }
+  return changed;
 }

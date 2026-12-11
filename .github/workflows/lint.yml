@@ -94,6 +94,12 @@ jobs:
     - name: '[lint] Run lint-no-bare-rm-rf.sh'
       if: ${{ !cancelled() }}
       run: bash tests/scripts/lint-no-bare-rm-rf.sh
+    - name: '[server-rowid-ratchet] python3 .github/scripts/check-server-rowid-ratchet.py --selftest'
+      if: ${{ !cancelled() }}
+      run: python3 .github/scripts/check-server-rowid-ratchet.py --selftest
+    - name: '[server-rowid-ratchet] python3 .github/scripts/check-server-rowid-ratchet.py'
+      if: ${{ !cancelled() }}
+      run: python3 .github/scripts/check-server-rowid-ratchet.py
   ratchets:
     name: lint (ratchets)
     runs-on: ubuntu-latest

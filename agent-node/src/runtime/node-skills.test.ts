@@ -524,3 +524,483 @@ describe("team skills", () => {
     expect(hit && "origin" in hit).toBe(false);
   });
 });
+
+import { execFileSync } from "node:child_process";
+import {
+  HUB_MANAGED_MARKER,
+  installManagedSkill,
+  isValidManagedSkillSlug,
+  listManagedSkills,
+  readManagedSkillMarker,
+  sha256Hex,
+  teamSkillDests,
+  uninstallManagedSkill,
+} from "./node-skills";
+
+describe("managed hub skills (#5991 security & runtime hot-link)", () => {
+  test("strict slug validation allows only ^[a-z0-9][a-z0-9-]{0,63}$", () => {
+    for (const ok of ["a", "0", "demo-skill", "skill-123-abc", "a".repeat(64)]) {
+      expect(isValidManagedSkillSlug(ok)).toBe(true);
+    }
+    for (const bad of [
+      "",
+      "-lead",
+      "Upper",
+      "has.dot",
+      "has_underscore",
+      "..",
+      ".",
+      "../escape",
+      "a/b",
+      "a\\b",
+      "a\0b",
+      "a b",
+      "a".repeat(65),
+      null,
+      123,
+    ]) {
+      expect(isValidManagedSkillSlug(bad)).toBe(false);
+    }
+  });
+
+  test("antigravity-acp links into both ~/.agents/skills and ~/.gemini/skills and lists origin hub/team", async () => {
+    const work = await tmp("skills-agy-w-");
+    const home = await tmp("skills-agy-h-");
+    const ctx = { workDir: work, home };
+    expect(teamSkillDests("antigravity-acp", ctx).map((d) => d.label)).toEqual([
+      "~/.agents/skills",
+      "~/.gemini/skills",
+    ]);
+    expect(skillRootsForRuntime("antigravity-acp", ctx).map((r) => r.label)).toContain("~/.anet/skills");
+
+    const body = md("hub deploy skill", "# Hub Deploy\n");
+    const hash = sha256Hex(body);
+    const res = await installManagedSkill(
+      { skill_id: "sk_1", slug: "hub-deploy", version: "1.0.0", content: body, content_hash: hash, origin: "install" },
+      ctx,
+      { runtime: "antigravity-acp" },
+    );
+    expect(res.action).toBe("installed");
+    expect(res.linked_dirs).toEqual(["~/.agents/skills", "~/.gemini/skills"]);
+    expect(res.warnings).toEqual([]);
+    expect(await fs.readlink(path.join(home, ".agents", "skills", "hub-deploy"))).toBe(
+      path.join(home, ".anet", "skills", "hub-deploy"),
+    );
+    expect(await fs.readlink(path.join(home, ".gemini", "skills", "hub-deploy"))).toBe(
+      path.join(home, ".anet", "skills", "hub-deploy"),
+    );
+
+    const marker = await readManagedSkillMarker(path.join(home, ".anet", "skills", "hub-deploy"));
+    expect(marker).toMatchObject({
+      skill_id: "sk_1",
+      slug: "hub-deploy",
+      version: "1.0.0",
+      content_hash: hash,
+      origin: "install",
+    });
+
+    const listed = await listSkills("antigravity-acp", ctx);
+    expect(listed.find((s) => s.name === "hub-deploy")).toMatchObject({
+      name: "hub-deploy",
+      scope: "user",
+      origin: "hub",
+    });
+    const read = await readSkill("antigravity-acp", ctx, "hub-deploy");
+    expect(read.origin).toBe("hub");
+    expect(read.content).toBe(body);
+
+    // Re-install with same hash & version is idempotent
+    const res2 = await installManagedSkill(
+      { skill_id: "sk_1", slug: "hub-deploy", version: "1.0.0", content: body, content_hash: hash, origin: "install" },
+      ctx,
+      { runtime: "antigravity-acp" },
+    );
+    expect(res2.action).toBe("unchanged");
+
+    // Update to v1.1.0 swaps atomically without leaving .tmp- or .old- dirs
+    const body2 = md("hub deploy v2", "# Hub Deploy v2\n");
+    const res3 = await installManagedSkill(
+      { skill_id: "sk_2", slug: "hub-deploy", version: "1.1.0", content: body2, content_hash: sha256Hex(body2), origin: "install" },
+      ctx,
+      { runtime: "antigravity-acp" },
+    );
+    expect(res3.action).toBe("updated");
+    const entries = await fs.readdir(teamSkillsDir(ctx));
+    expect(entries).toEqual(["hub-deploy"]);
+
+    // Uninstall removes managed dir and both agy runtime links
+    const un = await uninstallManagedSkill("hub-deploy", ctx, { runtime: "antigravity-acp" });
+    expect(un.removed).toBe(true);
+    expect(un.unlinked_dirs).toEqual(["~/.agents/skills", "~/.gemini/skills"]);
+    await expect(fs.lstat(path.join(home, ".anet", "skills", "hub-deploy"))).rejects.toThrow();
+    await expect(fs.lstat(path.join(home, ".agents", "skills", "hub-deploy"))).rejects.toThrow();
+    await expect(fs.lstat(path.join(home, ".gemini", "skills", "hub-deploy"))).rejects.toThrow();
+  });
+
+  test("rejects sha256 mismatch and oversized SKILL.md without leaving staging residue", async () => {
+    const work = await tmp("skills-hash-w-");
+    const home = await tmp("skills-hash-h-");
+    const ctx = { workDir: work, home };
+    const body = md("test");
+    await expect(
+      installManagedSkill(
+        { slug: "bad-hash", version: "1.0.0", content: body, content_hash: "0".repeat(64) },
+        ctx,
+        { runtime: "claude" },
+      ),
+    ).rejects.toThrow("content_hash mismatch");
+    await expect(
+      installManagedSkill(
+        { slug: "no-hash", version: "1.0.0", content: body },
+        ctx,
+        { runtime: "claude" },
+      ),
+    ).rejects.toThrow("content_hash");
+    const big = "x".repeat(SKILL_FILE_MAX_BYTES + 1);
+    await expect(
+      installManagedSkill(
+        { slug: "too-big", version: "1.0.0", content: big, content_hash: sha256Hex(big) },
+        ctx,
+        { runtime: "claude" },
+      ),
+    ).rejects.toThrow("over the");
+    expect(await listManagedSkills(ctx)).toEqual([]);
+  });
+
+  test("refuses to overwrite or delete unmanaged user hand-written skills and reports 「已有同名技能」", async () => {
+    const work = await tmp("skills-prot-w-");
+    const home = await tmp("skills-prot-h-");
+    const ctx = { workDir: work, home };
+    const body = md("hub body");
+
+    // Case 1: unmanaged dir in ~/.anet/skills/<slug>
+    await skill(teamSkillsDir(ctx), "handwritten", "USER LOCAL\n");
+    await expect(
+      installManagedSkill(
+        { slug: "handwritten", version: "1.0.0", content: body, content_hash: sha256Hex(body) },
+        ctx,
+        { runtime: "claude" },
+      ),
+    ).rejects.toThrow("已有同名技能");
+    expect(await fs.readFile(path.join(teamSkillsDir(ctx), "handwritten", "SKILL.md"), "utf8")).toBe("USER LOCAL\n");
+    await expect(uninstallManagedSkill("handwritten", ctx, { runtime: "claude" })).rejects.toThrow("不是 Hub 托管目录");
+    expect(await fs.readFile(path.join(teamSkillsDir(ctx), "handwritten", "SKILL.md"), "utf8")).toBe("USER LOCAL\n");
+
+    // Case 2: user hand-written skill in runtime dir (~/.agents/skills/<slug>)
+    await skill(path.join(home, ".agents", "skills"), "my-custom", "MY AGY SKILL\n");
+    await expect(
+      installManagedSkill(
+        { slug: "my-custom", version: "1.0.0", content: body, content_hash: sha256Hex(body) },
+        ctx,
+        { runtime: "antigravity-acp" },
+      ),
+    ).rejects.toThrow("已有同名技能");
+    expect(await fs.readFile(path.join(home, ".agents", "skills", "my-custom", "SKILL.md"), "utf8")).toBe("MY AGY SKILL\n");
+    // Did not leave orphaned managed dir in ~/.anet/skills
+    await expect(fs.lstat(path.join(teamSkillsDir(ctx), "my-custom"))).rejects.toThrow();
+    // Uninstall never deletes user hand-written skill in runtime dir
+    const un = await uninstallManagedSkill("my-custom", ctx, { runtime: "antigravity-acp" });
+    expect(un.removed).toBe(false);
+    expect(await fs.readFile(path.join(home, ".agents", "skills", "my-custom", "SKILL.md"), "utf8")).toBe("MY AGY SKILL\n");
+  });
+
+  test("rejects symlinks and FIFO device files; uninstall never follows symlinks", async () => {
+    const work = await tmp("skills-sym-w-");
+    const home = await tmp("skills-sym-h-");
+    const outside = await tmp("skills-sym-out-");
+    const ctx = { workDir: work, home };
+    const body = md("safe");
+
+    // Outside dir with fake marker to prove uninstall still refuses symlinks and never deletes outside target
+    const outsideTarget = path.join(outside, "victim");
+    await fs.mkdir(outsideTarget, { recursive: true });
+    await fs.writeFile(path.join(outsideTarget, "SECRET.txt"), "DO NOT DELETE\n");
+    await fs.writeFile(
+      path.join(outsideTarget, HUB_MANAGED_MARKER),
+      JSON.stringify({
+        skill_id: "sk_x",
+        slug: "sym-attack",
+        version: "1.0.0",
+        content_hash: sha256Hex(body),
+        origin: "install",
+        updated_at: new Date().toISOString(),
+      }),
+    );
+
+    await fs.mkdir(teamSkillsDir(ctx), { recursive: true });
+    await fs.symlink(outsideTarget, path.join(teamSkillsDir(ctx), "sym-attack"));
+
+    await expect(
+      installManagedSkill(
+        { slug: "sym-attack", version: "1.0.0", content: body, content_hash: sha256Hex(body) },
+        ctx,
+        { runtime: "claude" },
+      ),
+    ).rejects.toThrow("symlink is not allowed");
+    await expect(uninstallManagedSkill("sym-attack", ctx, { runtime: "claude" })).rejects.toThrow("拒绝卸载符号链接");
+    expect(await fs.readFile(path.join(outsideTarget, "SECRET.txt"), "utf8")).toBe("DO NOT DELETE\n");
+
+    // ~/.anet/skills itself is a symlink -> refused
+    const home2 = await tmp("skills-sym2-h-");
+    await fs.mkdir(path.join(home2, ".anet"), { recursive: true });
+    await fs.symlink(outside, path.join(home2, ".anet", "skills"));
+    await expect(
+      installManagedSkill(
+        { slug: "good-slug", version: "1.0.0", content: body, content_hash: sha256Hex(body) },
+        { workDir: work, home: home2 },
+        { runtime: "claude" },
+      ),
+    ).rejects.toThrow("symlink is not allowed");
+
+    // FIFO (special file) inside skill dir -> refused on Linux/macOS
+    if (process.platform !== "win32") {
+      const fifoDir = path.join(teamSkillsDir(ctx), "fifo-skill");
+      await fs.mkdir(fifoDir, { recursive: true });
+      await fs.writeFile(
+        path.join(fifoDir, HUB_MANAGED_MARKER),
+        JSON.stringify({
+          skill_id: "sk_f",
+          slug: "fifo-skill",
+          version: "1.0.0",
+          content_hash: sha256Hex(body),
+          origin: "install",
+          updated_at: new Date().toISOString(),
+        }),
+      );
+      execFileSync("mkfifo", [path.join(fifoDir, "pipe")]);
+      await expect(
+        installManagedSkill(
+          { slug: "fifo-skill", version: "1.0.0", content: body, content_hash: sha256Hex(body) },
+          ctx,
+          { runtime: "claude" },
+        ),
+      ).rejects.toThrow("device or special file is not allowed");
+    }
+  });
+
+  test("doorbell ops skill_install / skill_uninstall ack done & failed cleanly", async () => {
+    const work = await tmp("skills-db-w-");
+    const home = await tmp("skills-db-h-");
+    const body = md("remote install");
+    const hash = sha256Hex(body);
+    await skill(path.join(home, ".agents", "skills"), "taken-skill", "LOCAL\n");
+
+    const queue = [
+      {
+        request_id: "i1",
+        op: "skill_install",
+        content: JSON.stringify({ skill_id: "sk_1", slug: "fresh-skill", version: "1.0.0", content: body, content_hash: hash }),
+      },
+      {
+        request_id: "i2",
+        op: "skill_install",
+        content: JSON.stringify({ skill_id: "sk_2", slug: "taken-skill", version: "1.0.0", content: body, content_hash: hash }),
+      },
+      {
+        request_id: "i3",
+        op: "skill_install",
+        content: JSON.stringify({ skill_id: "sk_3", slug: "bad_slug", version: "1.0.0", content: body, content_hash: hash }),
+      },
+      {
+        request_id: "u1",
+        op: "skill_uninstall",
+        content: JSON.stringify({ slug: "fresh-skill" }),
+      },
+      {
+        request_id: "u2",
+        op: "skill_uninstall",
+        content: "fresh-skill",
+      },
+    ];
+    const acks: any[] = [];
+    await processRulesFileRequests({
+      callCommHub: async (method, params) => {
+        if (method === "get_rules_file_request") return { ok: true, request: queue.shift() ?? null };
+        acks.push(params);
+        return { ok: true };
+      },
+      runtime: "antigravity-acp",
+      workDir: work,
+      home,
+      log: () => {},
+      warn: () => {},
+    });
+    expect(acks.map((a) => [a.request_id, a.status])).toEqual([
+      ["i1", "done"],
+      ["i2", "failed"],
+      ["i3", "failed"],
+      ["u1", "done"],
+      ["u2", "done"],
+    ]);
+    const installed = JSON.parse(acks[0].content);
+    expect(installed).toMatchObject({
+      ok: true,
+      slug: "fresh-skill",
+      action: "installed",
+      origin: "install",
+      runtime_skill_scope: "host_shared",
+      shared_runtime: "agy",
+      linked_dirs: ["~/.agents/skills", "~/.gemini/skills"],
+    });
+    expect(acks[1].error).toContain("已有同名技能");
+    expect(acks[1].file_name).toBe("taken-skill");
+    expect(acks[2].error).toContain("invalid skill slug");
+    expect(acks[2].file_name).toBe("skills");
+    expect(JSON.parse(acks[3].content)).toMatchObject({ ok: true, slug: "fresh-skill", removed: true });
+    expect(JSON.parse(acks[4].content)).toMatchObject({ ok: true, slug: "fresh-skill", removed: false });
+    expect(await fs.readFile(path.join(home, ".agents", "skills", "taken-skill", "SKILL.md"), "utf8")).toBe("LOCAL\n");
+  });
+
+  test("runtime_skill_scope reports host_shared vs node_isolated across runtimes and CODEX_HOME", async () => {
+    const body = md("scope test");
+    const hash = sha256Hex(body);
+
+    const sharedCases: Array<{ runtime: string; expectedRuntime: string; codexHome?: string }> = [
+      { runtime: "claude", expectedRuntime: "claude" },
+      { runtime: "grok", expectedRuntime: "grok" },
+      { runtime: "opencode", expectedRuntime: "opencode" },
+      { runtime: "antigravity-acp", expectedRuntime: "agy" },
+      { runtime: "agy", expectedRuntime: "agy" },
+      { runtime: "codex", expectedRuntime: "codex" },
+    ];
+    for (const c of sharedCases) {
+      const work = await tmp("skills-scope-w-");
+      const home = await tmp("skills-scope-h-");
+      const r = await installManagedSkill(
+        { skill_id: "sk_s", slug: "scope-skill", version: "1.0.0", content: body, content_hash: hash },
+        { workDir: work, home, codexHome: c.codexHome },
+        { runtime: c.runtime },
+      );
+      expect(r.runtime_skill_scope).toBe("host_shared");
+      expect(r.shared_runtime).toBe(c.expectedRuntime);
+    }
+
+    // codex explicitly pointing at ~/.codex is still host_shared
+    const workSharedCodex = await tmp("skills-scope-w-");
+    const homeSharedCodex = await tmp("skills-scope-h-");
+    const rSharedCodex = await installManagedSkill(
+      { skill_id: "sk_sc", slug: "scope-skill", version: "1.0.0", content: body, content_hash: hash },
+      { workDir: workSharedCodex, home: homeSharedCodex, codexHome: path.join(homeSharedCodex, ".codex") },
+      { runtime: "codex" },
+    );
+    expect(rSharedCodex.runtime_skill_scope).toBe("host_shared");
+    expect(rSharedCodex.shared_runtime).toBe("codex");
+
+    // codex / codex-app-server with dedicated CODEX_HOME is node_isolated
+    for (const rt of ["codex", "codex-app-server"]) {
+      const work = await tmp("skills-iso-w-");
+      const home = await tmp("skills-iso-h-");
+      const dedicatedCodex = path.join(home, "isolated-codex-home");
+      const r = await installManagedSkill(
+        { skill_id: "sk_iso", slug: "scope-skill", version: "1.0.0", content: body, content_hash: hash },
+        { workDir: work, home, codexHome: dedicatedCodex },
+        { runtime: rt },
+      );
+      expect(r.runtime_skill_scope).toBe("node_isolated");
+      expect(r.shared_runtime).toBeNull();
+    }
+  });
+
+  test("doorbell skill_install always forces origin='install' even if payload passes origin='team_sync'", async () => {
+    const work = await tmp("skills-orig-w-");
+    const home = await tmp("skills-orig-h-");
+    const dedicatedCodex = path.join(home, "node-codex-home");
+    const body = md("forced install origin");
+    const hash = sha256Hex(body);
+    const queue = [
+      {
+        request_id: "force-1",
+        op: "skill_install",
+        content: JSON.stringify({
+          skill_id: "sk_forged",
+          slug: "forged-origin",
+          version: "1.0.0",
+          content: body,
+          content_hash: hash,
+          origin: "team_sync",
+        }),
+      },
+    ];
+    const acks: any[] = [];
+    await processRulesFileRequests({
+      callCommHub: async (method, params) => {
+        if (method === "get_rules_file_request") return { ok: true, request: queue.shift() ?? null };
+        acks.push(params);
+        return { ok: true };
+      },
+      runtime: "codex-app-server",
+      workDir: work,
+      home,
+      codexHome: dedicatedCodex,
+      log: () => {},
+      warn: () => {},
+    });
+    expect(acks.length).toBe(1);
+    expect(acks[0].status).toBe("done");
+    const result = JSON.parse(acks[0].content);
+    expect(result).toMatchObject({
+      ok: true,
+      slug: "forged-origin",
+      origin: "install",
+      runtime_skill_scope: "node_isolated",
+      shared_runtime: null,
+    });
+    const marker = await readManagedSkillMarker(path.join(teamSkillsDir({ workDir: work, home }), "forged-origin"));
+    expect(marker?.origin).toBe("install");
+  });
+
+  test("doorbell skill_install / skill_uninstall failed acks preserve valid slug and fallback to 'skills' only when slug is invalid", async () => {
+    const work = await tmp("skills-fslug-w-");
+    const home = await tmp("skills-fslug-h-");
+    const ctx = { workDir: work, home };
+    await skill(teamSkillsDir(ctx), "user-owned", "HANDWRITTEN\n");
+
+    const queue = [
+      {
+        request_id: "f-inst-valid",
+        op: "skill_install",
+        content: JSON.stringify({
+          skill_id: "sk_bad_hash",
+          slug: "valid-install-slug",
+          version: "1.0.0",
+          content: md("mismatch"),
+          content_hash: "0".repeat(64),
+        }),
+      },
+      {
+        request_id: "f-inst-badjson",
+        op: "skill_install",
+        content: "{not-json",
+      },
+      {
+        request_id: "f-uninst-valid",
+        op: "skill_uninstall",
+        content: JSON.stringify({ slug: "user-owned" }),
+      },
+      {
+        request_id: "f-uninst-invalid",
+        op: "skill_uninstall",
+        content: JSON.stringify({ slug: "bad_slug" }),
+      },
+    ];
+    const acks: any[] = [];
+    await processRulesFileRequests({
+      callCommHub: async (method, params) => {
+        if (method === "get_rules_file_request") return { ok: true, request: queue.shift() ?? null };
+        acks.push(params);
+        return { ok: true };
+      },
+      runtime: "claude",
+      workDir: work,
+      home,
+      log: () => {},
+      warn: () => {},
+    });
+    expect(acks.map((a) => [a.request_id, a.status, a.file_name])).toEqual([
+      ["f-inst-valid", "failed", "valid-install-slug"],
+      ["f-inst-badjson", "failed", "skills"],
+      ["f-uninst-valid", "failed", "user-owned"],
+      ["f-uninst-invalid", "failed", "skills"],
+    ]);
+  });
+});

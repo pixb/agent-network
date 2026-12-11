@@ -6,10 +6,14 @@ import os from "node:os";
 import path from "node:path";
 import {
   RULES_FILE_MAX_BYTES,
+  RULES_FILE_POLL_MAX_BACKOFF_MS,
+  RULES_FILE_POLL_MS,
+  formatRulesFilePollError,
   processRulesFileRequests,
   readRulesFile,
   resolveRulesFilePath,
   rulesFileNameForRuntime,
+  startRulesFilePolling,
   writeRulesFile,
 } from "./rules-file";
 
@@ -124,6 +128,58 @@ describe("门铃循环（#225 验收第 5 条：hub 塞路径也写不到别处�
     expect(logs).not.toContain("good-code");
   });
 
+  test("agy 登录：submit 成功后先 ack done 再异步触发 onAgyLoginSuccess 刷新回调，且回调异常不阻断 ack done", async () => {
+    const d = await tmpDir();
+    const order: string[] = [];
+    const hub = fakeHub([
+      { request_id: "lg_ok", op: "agy_login_submit", content: JSON.stringify({ login_id: "L1", code: "good" }) },
+    ]);
+    const origCall = hub.callCommHub;
+    const wrappedHub = {
+      ...hub,
+      callCommHub: async (method: string, params: Record<string, unknown>) => {
+        if (method === "ack_rules_file_request") order.push("ack");
+        return origCall(method, params);
+      },
+    };
+    const agyLogin = {
+      start: async () => ({ ok: false as const, reason: "unused" }),
+      submit: async () => { order.push("submit"); return { ok: true as const }; },
+      cancel: () => true,
+    };
+    let resolveRefresh!: () => void;
+    const refreshDone = new Promise<void>(r => { resolveRefresh = r; });
+    await processRulesFileRequests({
+      ...wrappedHub,
+      runtime: "antigravity",
+      workDir: d,
+      agyLogin,
+      onAgyLoginSuccess: async () => { order.push("refresh"); resolveRefresh(); },
+      ...quiet,
+    });
+    await refreshDone;
+    expect(order).toEqual(["submit", "ack", "refresh"]);
+
+    // 回调抛错时，仍正常 ack done，仅打 warn
+    const warns: string[] = [];
+    const hub2 = fakeHub([
+      { request_id: "lg_warn", op: "agy_login_submit", content: JSON.stringify({ login_id: "L2", code: "good" }) },
+    ]);
+    await processRulesFileRequests({
+      ...hub2,
+      runtime: "antigravity",
+      workDir: d,
+      agyLogin,
+      onAgyLoginSuccess: async () => { throw new Error("refresh boom"); },
+      log: () => {},
+      warn: m => warns.push(m),
+    });
+    await new Promise(r => setTimeout(r, 10));
+    const ack2 = hub2.calls.find(c => c.method === "ack_rules_file_request")!.params;
+    expect(ack2).toMatchObject({ request_id: "lg_warn", status: "done" });
+    expect(warns.some(w => w.includes("post-login refresh failed"))).toBe(true);
+  });
+
   test("agy 登录：非 antigravity 节点 ack failed，不假装成功", async () => {
     const d = await tmpDir();
     const hub = fakeHub([{ request_id: "lg_x", op: "agy_login_start" }]);
@@ -136,5 +192,104 @@ describe("门铃循环（#225 验收第 5 条：hub 塞路径也写不到别处�
     const hub = fakeHub([]);
     expect(await processRulesFileRequests({ ...hub, runtime: "claude", workDir: await tmpDir(), ...quiet })).toBe(0);
     expect(hub.calls.map(c => c.method)).toEqual(["get_rules_file_request"]);
+  });
+});
+
+describe("轮询退避与脱敏错误摘要（#6000）", () => {
+  function fakeTimers() {
+    let nextId = 1;
+    const active = new Map<number, { fn: () => void; delayMs: number }>();
+    const delays: number[] = [];
+    const setTimeoutFn = ((fn: () => void, ms: number) => {
+      const id = nextId++;
+      delays.push(ms);
+      active.set(id, { fn, delayMs: ms });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const clearTimeoutFn = ((id: ReturnType<typeof setTimeout>) => {
+      active.delete(id as unknown as number);
+    }) as typeof clearTimeout;
+    const tick = async () => {
+      const first = active.entries().next().value as [number, { fn: () => void; delayMs: number }] | undefined;
+      if (!first) return false;
+      active.delete(first[0]);
+      first[1].fn();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      return true;
+    };
+    return { setTimeoutFn, clearTimeoutFn, active, delays, tick };
+  }
+
+  test("formatRulesFilePollError 保留根因 code 且彻底脱敏 token / Authorization / 代理口令 / 路径", () => {
+    const cause = Object.assign(new Error("connect ECONNRESET"), { code: "ECONNRESET" });
+    const fetchErr = new TypeError("fetch failed", { cause });
+    expect(formatRulesFilePollError(fetchErr)).toBe("TypeError: fetch failed (ECONNRESET)");
+
+    const leaky = new Error(
+      "HTTP 502 via http://bob:mySecretPass@10.0.0.1:8080 Authorization: Bearer tok_live_987654 ntok_secret /private/path/config.json",
+    );
+    const summary = formatRulesFilePollError(leaky);
+    expect(summary).not.toContain("mySecretPass");
+    expect(summary).not.toContain("tok_live_987654");
+    expect(summary).not.toContain("ntok_secret");
+    expect(summary).not.toContain("/private/path");
+    expect(summary).toContain("HTTP 502");
+  });
+
+  test("连续失败按指数退避到上限，任一次成功（含外部门铃补拉）立即恢复正常周期", async () => {
+    const timers = fakeTimers();
+    const warns: string[] = [];
+    const logs: string[] = [];
+    let shouldFail = true;
+
+    const callCommHub = async () => {
+      if (shouldFail) {
+        const cause = Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT" });
+        throw new TypeError("fetch failed Authorization: Bearer secret_abc ntok_live123456", { cause });
+      }
+      return { ok: true, request: null };
+    };
+    const deps = {
+      callCommHub,
+      runtime: "codex",
+      workDir: ".",
+      log: (m: string) => logs.push(m),
+      warn: (m: string) => warns.push(m),
+    };
+
+    const stop = startRulesFilePolling(deps, {
+      intervalMs: RULES_FILE_POLL_MS,
+      maxBackoffMs: RULES_FILE_POLL_MAX_BACKOFF_MS,
+      setTimeout: timers.setTimeoutFn,
+      clearTimeout: timers.clearTimeoutFn,
+    });
+
+    try {
+      // Initial schedule = 15s, then 6 consecutive failures → 30s, 60s, 120s, 240s, 300s, 300s
+      for (let i = 0; i < 6; i++) {
+        expect(await timers.tick()).toBe(true);
+      }
+      expect(timers.delays).toEqual([15_000, 30_000, 60_000, 120_000, 240_000, 300_000, 300_000]);
+      expect(warns).toHaveLength(6);
+      expect(warns[0]).toContain("[rules-file] poll_failed (streak=1, next=30s):");
+      expect(warns[0]).toContain("ETIMEDOUT");
+      expect(warns.join("\n")).not.toContain("secret_abc");
+      expect(warns.join("\n")).not.toContain("ntok_live123456");
+
+      // External doorbell/reconnect drain succeeds while backed off → immediately resets to 15s!
+      shouldFail = false;
+      expect(await processRulesFileRequests(deps)).toBe(0);
+      expect(timers.delays.at(-1)).toBe(RULES_FILE_POLL_MS);
+      expect(logs.some((l) => l.includes("poll recovered after 6 failure(s)"))).toBe(true);
+
+      // Next scheduled poll succeeds and stays at 15s
+      expect(await timers.tick()).toBe(true);
+      expect(timers.delays.at(-1)).toBe(RULES_FILE_POLL_MS);
+    } finally {
+      stop();
+    }
+    expect(timers.active.size).toBe(0);
   });
 });

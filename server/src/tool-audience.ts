@@ -29,6 +29,8 @@ export const TOOL_AUDIENCE: Readonly<Record<string, ToolAudience>> = {
   get_adopt_request: "protocol", ack_adopt_request: "protocol",
   // ── 节点:用户令牌一律 network_token_required ──
   report_status: "node", org_whoami: "node",
+  // admin 2026-11-24 —— 要密钥弹卡片：只有节点会为自己要密钥。
+  request_secret: "node",
   // #733 定时任务:节点工具(用户令牌一律 network_token_required;人走 REST /api/scheduled-tasks)
   schedule_list: "node", schedule_get: "node", schedule_create: "node", schedule_update: "node",
   schedule_cancel: "node", schedule_run_now: "node", schedule_runs: "node", schedule_batch_interval: "node",
@@ -92,6 +94,8 @@ function nodeHidden(name: string, verdictFor: (cls: string) => Verdict): boolean
   const v = verdictFor(cls);
   if (!v) return false;
   if (v.reason === "mode_readonly" || v.reason === "mode_restricted_not_assigned") return true;
+  // 节点默认不能广播：直接不列，模型看不到就不会拿它去「回复」单个对端（2026-12-04 惊群）。
+  if (v.reason === "broadcast_not_granted") return true;
   return nodePermissionsFlag() === "enforce";
 }
 
@@ -99,8 +103,11 @@ function nodeHidden(name: string, verdictFor: (cls: string) => Verdict): boolean
 export function listedToolFilter(caller: ToolCaller): (name: string) => boolean {
   if (caller.kind === "anonymous") return () => true;
   if (caller.kind === "user") return name => { const a = TOOL_AUDIENCE[name]; return a !== "node" && a !== "protocol"; };
-  const id = caller.tokenId && caller.networkId ? nodeIdentity(caller.tokenId, caller.networkId) : null;
+  // 2026-11-23 —— 身份/权限现查：McpServer 实例会被复用，注册时快照会把
+  // 「节点改绑 / 权限模式变更」冻结到 Hub 重启为止。
+  const currentId = () => (caller.tokenId && caller.networkId ? nodeIdentity(caller.tokenId, caller.networkId) : null);
   const verdictFor = (cls: string): Verdict => {
+    const id = currentId();
     if (!id) return null;
     if (cls === "broadcast") return broadcastVerdict(id);
     if (cls === "node_write") return writeVerdict(id);

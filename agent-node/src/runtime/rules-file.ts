@@ -12,7 +12,7 @@
 
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { readSkill, skillView } from "./node-skills";
+import { installManagedSkill, isValidManagedSkillSlug, readSkill, skillView, uninstallManagedSkill } from "./node-skills";
 import { listNodeFiles, readNodeFile } from "./node-files";
 
 export const RULES_FILE_MAX_BYTES = 256 * 1024;
@@ -94,7 +94,7 @@ export interface RulesFileRequest {
   /** read/write = 规则文件;skills_list/skill_read = 只读技能(node-skills.ts),content 是技能名;
    *  files_list/file_read = 只读项目文件夹(node-files.ts),content 是相对工作目录的路径;
    *  logs_tail = 只读本节点运行日志(node-logs.ts),content 是过滤参数 JSON(没有路径)。 */
-  op: "read" | "write" | "skills_list" | "skill_read" | "files_list" | "file_read" | "logs_tail"
+  op: "read" | "write" | "skills_list" | "skill_read" | "skill_install" | "skill_uninstall" | "files_list" | "file_read" | "logs_tail"
     /** 2026-11-20 — agy 登录（handoff/agy-login-channel-design.md）。start 的 content 为空；
      *  submit 的 content 是 hub 转来的 {login_id, code}（授权码只进子进程 stdin，不写日志）。 */
     | "agy_login_start" | "agy_login_submit";
@@ -113,12 +113,16 @@ export interface ProcessRulesFileDeps {
   /** logs_tail 用:读本进程自己的日志并脱敏(agent-node 的 runtime/node-logs.ts,由 cli.ts 注入)。
    *  参数是 hub 转来的过滤 JSON;没有路径。缺省(例如 claude-code 通道进程)时 logs_tail 回 failed。 */
   logsTail?: (rawParams: string | undefined) => Promise<{ files: string[]; lines: unknown[]; matched: number }>;
+  /** 可选脱敏回调（cli.ts 注入 persistenceRedactor），轮询失败写告警前先过它。 */
+  redact?: (text: string) => string;
   /** agy 登录会话管理器（agy-login.ts 的 createAgyLoginManager()）；非 antigravity 节点不注入。 */
   agyLogin?: {
     start(): Promise<{ ok: true; session: { loginId: string; url: string; expiresAt: number } } | { ok: false; reason: string }>;
     submit(loginId: string, code: string): Promise<{ ok: true } | { ok: false; reason: string }>;
     cancel(loginId?: string): boolean;
   };
+  /** agy 登录/切号成功后的回调：立即清旧账号会话、强制重探 agy models 并刷新上报快照。 */
+  onAgyLoginSuccess?: () => void | Promise<void>;
 }
 
 /** 一次门铃最多处理这么多条，防止 hub 侧异常堆积把节点拖进死循环。 */
@@ -129,24 +133,199 @@ export const RULES_FILE_MAX_PER_DOORBELL = 8;
  * 返回处理条数（测试用）。
  */
 const activeDrains = new WeakMap<ProcessRulesFileDeps["callCommHub"], Promise<number>>();
+const pollResetters = new WeakMap<ProcessRulesFileDeps["callCommHub"], Set<() => void>>();
 
 /** Doorbells, reconnects and polling share one drain per authenticated client. */
 export function processRulesFileRequests(deps: ProcessRulesFileDeps): Promise<number> {
   const active = activeDrains.get(deps.callCommHub);
   if (active) return active;
-  const drain = drainRulesFileRequests(deps).finally(() => activeDrains.delete(deps.callCommHub));
+  const drain = drainRulesFileRequests(deps)
+    .then((handled) => {
+      const resetters = pollResetters.get(deps.callCommHub);
+      if (resetters) {
+        for (const reset of [...resetters]) reset();
+      }
+      return handled;
+    })
+    .finally(() => activeDrains.delete(deps.callCommHub));
   activeDrains.set(deps.callCommHub, drain);
   return drain;
 }
 
 export const RULES_FILE_POLL_MS = 15_000;
+export const RULES_FILE_POLL_MAX_BACKOFF_MS = 5 * 60_000;
 
-export function startRulesFilePolling(deps: ProcessRulesFileDeps, intervalMs = RULES_FILE_POLL_MS): () => void {
-  const timer = setInterval(() => {
-    void processRulesFileRequests(deps).catch(() => deps.warn("[rules-file] poll_failed"));
-  }, intervalMs);
-  timer.unref?.();
-  return () => clearInterval(timer);
+export interface RulesFilePollingOptions {
+  intervalMs?: number;
+  maxBackoffMs?: number;
+  setTimeout?: typeof setTimeout;
+  clearTimeout?: typeof clearTimeout;
+}
+
+const POLL_ERROR_SCRUB_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/\b(?:ntok|utok|atok|stok)_[A-Za-z0-9_-]{3,}\b/g, "[REDACTED]"],
+  [/\bghp_[A-Za-z0-9]{20,}\b/g, "[REDACTED]"],
+  [/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, "[REDACTED]"],
+  [/\bxox[abprs]-[A-Za-z0-9-]{16,}\b/g, "[REDACTED]"],
+  [/\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]"],
+  [/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, "[REDACTED]"],
+  [/(\b(?:proxy-)?authorization\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?[^\s,;'"}\]]+/gi, "$1[REDACTED]"],
+  [/(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{4,}/gi, "$1[REDACTED]"],
+  [/([a-z][a-z0-9+.-]*:\/\/)[^\s:@/]+:[^@\s/]+@/gi, "$1[REDACTED]@"],
+  [/(\b[A-Za-z0-9_]*(?:token|secret|password|passwd|api_?key|auth)\s*[:=]\s*["']?)[^\s,;'"}\]]+/gi, "$1[REDACTED]"],
+  [/([?&](?:token|access_token|api_key|apikey|key|secret|password|auth)=)[^&\s]+/gi, "$1[REDACTED]"],
+  [/(^|[\s(:='"\[])(\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]*)/g, "$1[REDACTED_PATH]"],
+  [/\b[A-Za-z]:\\(?:[^\s\\/:*?"<>|]+\\)*[^\s\\/:*?"<>|]*/g, "[REDACTED_PATH]"],
+];
+
+/** Self-contained redacted single-line summary for rules-file poll failures (parity-safe: zero extra imports). */
+export function formatRulesFilePollError(
+  err: unknown,
+  redact?: (text: string) => string,
+  maxLen = 160,
+): string {
+  let headline: string;
+  if (err instanceof Error) {
+    const name = err.name && err.name !== "Error" ? err.name : "Error";
+    headline = err.message ? `${name}: ${err.message}` : name;
+  } else if (typeof err === "string") {
+    headline = err;
+  } else if (err && typeof err === "object" && typeof (err as any).message === "string") {
+    headline = String((err as any).message);
+  } else {
+    headline = String(err);
+  }
+
+  const codes: string[] = [];
+  const seen = new Set<unknown>();
+  const queue: Array<{ node: unknown; depth: number }> = [{ node: err, depth: 0 }];
+  while (queue.length > 0) {
+    const { node, depth } = queue.shift()!;
+    if (!node || typeof node !== "object" || depth > 5 || seen.has(node)) continue;
+    seen.add(node);
+    const rec = node as Record<string, unknown>;
+    if (typeof rec.code === "string" && rec.code.trim()) {
+      const c = rec.code.trim().toUpperCase();
+      if (!headline.toUpperCase().includes(c) && !codes.includes(c)) codes.push(c);
+    } else if (typeof rec.code === "number" && Number.isFinite(rec.code)) {
+      const c = String(rec.code);
+      if (!headline.includes(c) && !codes.includes(c)) codes.push(c);
+    }
+    if (rec.cause !== undefined) queue.push({ node: rec.cause, depth: depth + 1 });
+    if (Array.isArray(rec.errors)) {
+      for (const inner of rec.errors.slice(0, 4)) queue.push({ node: inner, depth: depth + 1 });
+    }
+  }
+
+  let text = codes.length > 0 ? `${headline} (${codes.slice(0, 2).join(", ")})` : headline;
+  if (redact) {
+    try {
+      text = redact(text);
+    } catch {
+      // Never let a custom redactor break poll warning emission.
+    }
+  }
+  for (const [pattern, replacement] of POLL_ERROR_SCRUB_PATTERNS) {
+    pattern.lastIndex = 0;
+    text = text.replace(pattern, replacement);
+  }
+  text = text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  if (!text) return "unknown error";
+  const cap = Math.max(32, maxLen);
+  return text.length > cap ? `${text.slice(0, cap - 1)}…` : text;
+}
+
+function formatPollInterval(ms: number): string {
+  if (ms >= 1000 && ms % 1000 === 0) return `${ms / 1000}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${ms}ms`;
+}
+
+export function startRulesFilePolling(
+  deps: ProcessRulesFileDeps,
+  intervalOrOptions: number | RulesFilePollingOptions = RULES_FILE_POLL_MS,
+): () => void {
+  const opts: RulesFilePollingOptions =
+    typeof intervalOrOptions === "number" ? { intervalMs: intervalOrOptions } : intervalOrOptions;
+  const baseMs = Math.max(1, opts.intervalMs ?? RULES_FILE_POLL_MS);
+  const maxBackoffMs = Math.max(baseMs, opts.maxBackoffMs ?? RULES_FILE_POLL_MAX_BACKOFF_MS);
+  const setTimeoutFn = opts.setTimeout ?? setTimeout;
+  const clearTimeoutFn = opts.clearTimeout ?? clearTimeout;
+
+  let stopped = false;
+  let inFlight = false;
+  let consecutiveFailures = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeoutFn(timer);
+      timer = null;
+    }
+  };
+
+  const schedule = (delayMs: number) => {
+    clearTimer();
+    if (stopped) return;
+    timer = setTimeoutFn(() => {
+      timer = null;
+      void runTick();
+    }, delayMs);
+    (timer as any)?.unref?.();
+  };
+
+  const onDrainSuccess = () => {
+    if (stopped || consecutiveFailures === 0) return;
+    const prevStreak = consecutiveFailures;
+    consecutiveFailures = 0;
+    deps.log(
+      `[rules-file] poll recovered after ${prevStreak} failure(s); interval reset to ${formatPollInterval(baseMs)}`,
+    );
+    if (!inFlight) {
+      schedule(baseMs);
+    }
+  };
+
+  let resetters = pollResetters.get(deps.callCommHub);
+  if (!resetters) {
+    resetters = new Set();
+    pollResetters.set(deps.callCommHub, resetters);
+  }
+  resetters.add(onDrainSuccess);
+
+  const runTick = async () => {
+    if (stopped) return;
+    inFlight = true;
+    try {
+      await processRulesFileRequests(deps);
+      inFlight = false;
+      if (stopped) return;
+      consecutiveFailures = 0;
+      schedule(baseMs);
+    } catch (err) {
+      inFlight = false;
+      if (stopped) return;
+      consecutiveFailures += 1;
+      const nextDelayMs = Math.min(maxBackoffMs, baseMs * Math.pow(2, consecutiveFailures));
+      const summary = formatRulesFilePollError(err, deps.redact);
+      deps.warn(
+        `[rules-file] poll_failed (streak=${consecutiveFailures}, next=${formatPollInterval(nextDelayMs)}): ${summary}`,
+      );
+      schedule(nextDelayMs);
+    }
+  };
+
+  schedule(baseMs);
+
+  return () => {
+    stopped = true;
+    clearTimer();
+    const set = pollResetters.get(deps.callCommHub);
+    if (set) {
+      set.delete(onDrainSuccess);
+      if (set.size === 0) pollResetters.delete(deps.callCommHub);
+    }
+  };
 }
 
 async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<number> {
@@ -156,6 +335,7 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
     const req = pull?.request as RulesFileRequest | null | undefined;
     if (!req || typeof req.request_id !== "string") return handled;
     handled += 1;
+    let failedSkillSlug: string | null = null;
     try {
       if (req.op === "read") {
         const r = await readRulesFile(deps.workDir, deps.runtime);
@@ -196,6 +376,74 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
           content: JSON.stringify(r),
         });
         deps.log(`[skills] read ${r.path_rel} bytes=${Buffer.byteLength(r.content, "utf8")} (${req.request_id})`);
+      } else if (req.op === "skill_install") {
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(String(req.content || "")) as Record<string, unknown>;
+        } catch {
+          throw new Error("skill_install payload must be valid JSON");
+        }
+        if (isValidManagedSkillSlug(parsed.slug)) failedSkillSlug = parsed.slug;
+        const r = await installManagedSkill(
+          {
+            skill_id: typeof parsed.skill_id === "string" ? parsed.skill_id : "",
+            slug: String(parsed.slug ?? ""),
+            version: typeof parsed.version === "string" ? parsed.version : undefined,
+            content: typeof parsed.content === "string" ? parsed.content : (parsed.content as any),
+            content_hash: typeof parsed.content_hash === "string"
+              ? parsed.content_hash
+              : typeof parsed.sha256 === "string"
+                ? parsed.sha256
+                : undefined,
+            // 门铃按节点安装一律强制 origin="install"（忽略 payload 里任何 origin 字段），
+            // 防止下次全网同步清理 team_sync 时误删管理员手动安装的技能；
+            // 只有 team-skills-sync 主动拉取路径才写 origin="team_sync"。
+            origin: "install",
+          },
+          { workDir: deps.workDir, home: deps.home, codexHome: deps.codexHome ?? process.env.CODEX_HOME },
+          {
+            runtime: deps.runtime,
+            requireContentHash: true,
+            failOnRuntimeConflict: true,
+            say: { log: deps.log, warn: deps.warn },
+          },
+        );
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: r.slug,
+          exists: true,
+          content: JSON.stringify(r),
+        });
+        deps.log(
+          `[skills] installed ${r.slug}@${r.version} action=${r.action} scope=${r.runtime_skill_scope} linked=${r.linked_dirs.join(",") || "none"} (${req.request_id})`,
+        );
+      } else if (req.op === "skill_uninstall") {
+        const raw = typeof req.content === "string" ? req.content.trim() : "";
+        let slug: unknown = raw;
+        if (raw.startsWith("{")) {
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(raw) as Record<string, unknown>;
+          } catch {
+            throw new Error("skill_uninstall payload must be valid JSON or slug");
+          }
+          slug = parsed.slug;
+        }
+        if (isValidManagedSkillSlug(slug)) failedSkillSlug = slug;
+        const r = await uninstallManagedSkill(
+          slug,
+          { workDir: deps.workDir, home: deps.home, codexHome: deps.codexHome ?? process.env.CODEX_HOME },
+          { runtime: deps.runtime },
+        );
+        await deps.callCommHub("ack_rules_file_request", {
+          request_id: req.request_id,
+          status: "done",
+          file_name: r.slug,
+          exists: false,
+          content: JSON.stringify(r),
+        });
+        deps.log(`[skills] uninstalled ${r.slug} removed=${r.removed} unlinked=${r.unlinked_dirs.join(",") || "none"} (${req.request_id})`);
       } else if (req.op === "files_list") {
         // 根目录与 resolveRulesFilePath 相同(deps.workDir);边界全在 node-files.ts。
         const r = await listNodeFiles(deps.workDir, req.content);
@@ -235,6 +483,8 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
         const parsed = JSON.parse(String(req.content || "{}"));
         const r = await deps.agyLogin.submit(String(parsed.login_id || ""), String(parsed.code || ""));
         if (!r.ok) throw new Error(`agy login submit failed: ${r.reason}`);
+        // 先 ack done 让 Hub 立刻确认登录成功并清除授权码，避免慢速探测/重报触发 60s 规则请求超时；
+        // 随后以 best-effort 后台异步刷新会话与 agy_login_state 快照。
         await deps.callCommHub("ack_rules_file_request", {
           request_id: req.request_id,
           status: "done",
@@ -243,6 +493,13 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
           content: JSON.stringify({ ok: true }),
         });
         deps.log(`[agy-login] submit ok (${req.request_id})`);
+        if (deps.onAgyLoginSuccess) {
+          void Promise.resolve()
+            .then(() => deps.onAgyLoginSuccess?.())
+            .catch((refreshErr: any) => {
+              deps.warn(`[agy-login] post-login refresh failed: ${String(refreshErr?.message || refreshErr).slice(0, 200)}`);
+            });
+        }
       } else if (req.op === "logs_tail") {
         if (!deps.logsTail) throw new Error("this process does not serve its run log");
         const r = await deps.logsTail(req.content);
@@ -265,7 +522,15 @@ async function drainRulesFileRequests(deps: ProcessRulesFileDeps): Promise<numbe
         await deps.callCommHub("ack_rules_file_request", {
           request_id: req.request_id,
           status: "failed",
-          file_name: req.op === "logs_tail" ? "logs" : req.op === "skills_list" || req.op === "skill_read" ? "skills" : req.op === "files_list" || req.op === "file_read" ? "files" : rulesFileNameForRuntime(deps.runtime),
+          file_name: req.op === "logs_tail"
+            ? "logs"
+            : req.op === "skill_install" || req.op === "skill_uninstall"
+              ? (failedSkillSlug ?? "skills")
+              : req.op === "skills_list" || req.op === "skill_read"
+                ? "skills"
+                : req.op === "files_list" || req.op === "file_read"
+                  ? "files"
+                  : rulesFileNameForRuntime(deps.runtime),
           error: msg,
         });
       } catch (ackErr: any) {

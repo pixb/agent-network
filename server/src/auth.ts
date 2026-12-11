@@ -385,6 +385,7 @@ function lookupToken(token: string): { row: any; rejected?: undefined } | { row?
   const cutoff = idleCutoffOffset();
   const row = db.get<any>(
     `SELECT t.token_id, t.user_id, t.network_id, t.scope, t.name AS token_name,
+            t.role AS token_role, t.delegated_from_node_id,
             u.username, u.display_name, u.avatar_url, u.email, u.role,
             CASE WHEN t.network_id IS NULL THEN 1
                  WHEN EXISTS (SELECT 1 FROM network_members nm WHERE nm.network_id = t.network_id AND nm.user_id = t.user_id) THEN 1
@@ -422,19 +423,28 @@ export function tokenRejection(token: string | null | undefined): { reason: Toke
     : { reason: r.rejected, hint: "this token's owner only has access to granted Agents in this network, and network tokens need full Agent access; ask a network admin to set the owner's Agent access to all" };
 }
 
-export function resolveToken(token: string): { user: AuthUser; networkId: string | null; tokenName: string | null; tokenId: string | null } | null {
+export function resolveToken(token: string, opts?: { touchLastUsed?: boolean }): { user: AuthUser; networkId: string | null; tokenName: string | null; tokenId: string | null; isNodeChild?: boolean } | null {
   const found = lookupToken(token);
   if (!found?.row) return null;
   const row = found.row;
 
-  // Update last_used(节流:见 LAST_USED_WRITE_INTERVAL_SECONDS)
-  db.run(
+  // Update last_used(节流:见 LAST_USED_WRITE_INTERVAL_SECONDS); #6007 memory-only stage push skips DB write.
+  if (opts?.touchLastUsed !== false) db.run(
     "UPDATE api_tokens SET last_used_at = datetime('now') WHERE token_id = ?1 AND (last_used_at IS NULL OR last_used_at < datetime('now', ?2))",
     [row.token_id, `-${LAST_USED_WRITE_INTERVAL_SECONDS} seconds`]
   );
 
+  // #5975 红线 ①：节点代理建出的子节点令牌（role='node_child' 或带 delegated_from_node_id）绝不继承人类 Hub admin 角色。
+  const isNodeChild = row.token_role === "node_child" || !!row.delegated_from_node_id;
   return {
-    user: { user_id: row.user_id, username: row.username, display_name: row.display_name, avatar_url: row.avatar_url, email: row.email, role: row.role },
+    user: {
+      user_id: row.user_id,
+      username: row.username,
+      display_name: row.display_name,
+      avatar_url: row.avatar_url,
+      email: row.email,
+      role: isNodeChild ? "user" : row.role,
+    },
     networkId: row.network_id,
     tokenId: row.token_id || null,
     // tokenName carries the binding identity. For node-scoped ntok_, it's
@@ -442,6 +452,7 @@ export function resolveToken(token: string): { user: AuthUser; networkId: string
     // from_session for any MCP send_task / send_message / etc, so peer
     // agents see who actually called them (not 'hub').
     tokenName: row.token_name || null,
+    ...(isNodeChild ? { isNodeChild: true } : {}),
   };
 }
 
@@ -538,7 +549,7 @@ export function deleteNetwork(userId: string, networkId: string): { ok: boolean;
     deleteNetworkAgentGroups(networkId); deleteDepartmentsForNetwork(networkId); for (const t of AGENT_TEAM_TABLES) if (tableExists(t)) db.run(`DELETE FROM ${t} WHERE network_id = ?1`, [networkId]); // #2144, #419, #764 (one line: docs pin auth.ts line numbers)
     // #993: the rules text belongs to the network; leaving it behind would make a
     // later network that reuses the id inherit somebody else's rules.
-    if (tableExists("network_rules")) db.run("DELETE FROM network_rules WHERE network_id = ?1", [networkId]);
+    if (tableExists("network_rules")) db.run("DELETE FROM network_rules WHERE network_id = ?1", [networkId]); if (tableExists("network_voice_configs")) db.run("DELETE FROM network_voice_configs WHERE network_id = ?1", [networkId]); if (tableExists("network_storage_configs")) db.run("DELETE FROM network_storage_configs WHERE network_id = ?1", [networkId]);
   });
   return { ok: true };
 }
@@ -756,6 +767,35 @@ export function getUserNetworkRole(userId: string, networkId: string): string | 
   return row?.role || null;
 }
 
+/**
+ * #5975 红线 ①：单一鉴权源头角色封顶 —— 节点代理创建的子节点令牌（role='node_child' 或带 delegated_from_node_id）
+ * 的网络角色最高只能到 member，绝不继承发起人/创建人的 owner/admin 角色。
+ */
+export function capNetworkRoleForCredential(role: string | null, isNodeChild: boolean): string | null {
+  if (!role) return null;
+  if (isNodeChild && (role === "owner" || role === "admin")) return "member";
+  return role;
+}
+
+/** 按凭证上下文查询有效网络角色（MCP 与 REST 统一出口；isNodeChild 时在源头封顶为 member）。 */
+export function getEffectiveNetworkRole(
+  cred: { userId?: string | null; isNodeChild?: boolean } | null | undefined,
+  networkId: string | null | undefined,
+): string | null {
+  if (!cred?.userId || !networkId) return null;
+  return capNetworkRoleForCredential(getUserNetworkRole(cred.userId, networkId), !!cred.isNodeChild);
+}
+
+/** 判断 tokenId 是否为节点代理创建的子节点令牌（供直调 registerTools 的单测与 MCP 源头统一判定）。 */
+export function isNodeChildTokenId(tokenId: string | null | undefined): boolean {
+  if (!tokenId) return false;
+  const row = db.get<{ role: string | null; delegated_from_node_id: string | null }>(
+    "SELECT role, delegated_from_node_id FROM api_tokens WHERE token_id = ?1",
+    tokenId,
+  );
+  return row?.role === "node_child" || !!row?.delegated_from_node_id;
+}
+
 const MEMBER_ROLES = new Set(["admin", "member", "viewer"]);
 
 /**
@@ -790,6 +830,7 @@ export function addNetworkMember(networkId: string, userId: string, role: string
 
 export function updateMemberRole(networkId: string, userId: string, newRole: string): { ok: boolean; error?: string } {
   if (newRole === "owner") return { ok: false, error: "cannot assign owner role" };
+  if (typeof newRole !== "string" || !MEMBER_ROLES.has(newRole)) return { ok: false, error: "invalid role" };
   const result = db.run("UPDATE network_members SET role = ?1 WHERE network_id = ?2 AND user_id = ?3 AND role != 'owner'",
     [newRole, networkId, userId]);
   return result.changes > 0 ? { ok: true } : { ok: false, error: "member not found or is owner" };
@@ -973,7 +1014,7 @@ const NETWORK_CONTENT_CHECKS: Array<[label: string, sql: string]> = [
   ["requirement_projects", "SELECT COUNT(*) AS cnt FROM requirement_projects WHERE network_id = ?1"],
   ["scheduled_tasks", "SELECT COUNT(*) AS cnt FROM scheduled_tasks WHERE network_id = ?1"],
   ["providers", "SELECT COUNT(*) AS cnt FROM providers WHERE network_id = ?1"],
-  ["network_secrets", "SELECT COUNT(*) AS cnt FROM network_secrets WHERE network_id = ?1"],
+  ["network_secrets", "SELECT COUNT(*) AS cnt FROM network_secrets WHERE network_id = ?1"], ["network_voice_configs", "SELECT COUNT(*) AS cnt FROM network_voice_configs WHERE network_id = ?1"], ["network_storage_configs", "SELECT COUNT(*) AS cnt FROM network_storage_configs WHERE network_id = ?1"],
   ["skillhub_skills", "SELECT COUNT(*) AS cnt FROM skillhub_skills WHERE network_id = ?1"],
   ["side_chats", "SELECT COUNT(*) AS cnt FROM side_chats WHERE network_id = ?1"],
   // #2144 —— 组是管理员手工建的配置,和 requirements 一样算内容:有组就拒,别替人删掉。
@@ -985,6 +1026,7 @@ const AGENT_TEAM_TABLES = ["network_agent_teams", "network_agent_team_members"];
 const NETWORK_CLEANUP_TABLES = [
   "network_members", "network_member_agent_grants", "network_invites", "api_tokens",
   "node_create_requests", "node_start_requests", "node_stop_requests", "node_rules_requests",
+  "opencode_v2_provider_requests",
   "node_config_updates", "rename_txn", "probe_results", "agent_telemetry", "completions",
   "task_events", "task_terminal_events", "task_late_replies", "scheduled_task_runs", "external_schedule_edits",
   // 标签颜色:网络本身的元数据(标签本体在 requirements 行里,那张表是阻断项)。

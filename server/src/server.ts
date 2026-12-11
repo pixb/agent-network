@@ -5,6 +5,8 @@ import { homedir } from "node:os";
 import { hostSupervisorIdentityRows } from "./host-supervisor-identity.js";
 import { buildServeErrorResponse } from "./serve-error.js";
 import { sanitizeRuntimeReadiness } from "./runtime-readiness.js";
+import { sanitizeAgyQuota, type AgyQuotaSnapshot } from "./agy-quota-sanitize.js";
+import { sanitizeOpencodeUsage, type OpencodeUsageSnapshot } from "./opencode-usage-sanitize.js";
 import { markGzipReusable, maybeGzipResponse, trimLightTask } from "./http-gzip";
 import { ifNoneMatchHits, memoStatusBody } from "./status-read-cache";
 import { dispatchQueueInfo, queueDepthByNode, queueDepthKey } from "./task-queue-ahead.js";
@@ -15,7 +17,9 @@ import { statusAliasResolverRead } from "./status-alias-resolver.js";
 import { readNodeHealth } from "./node-health-store.js";
 import { wantsAllTools } from "./tool-audience.js";
 import { assertNodeHealthy, degradedLayers } from "./node-health-guard.js";
-import { GRANT_CAPABILITIES, grantsWithinManaged, listNodeGrants, parseNodeGrants, replaceNodeGrants } from "./node-grants.js";
+import { deleteNodeGrants, GRANT_CAPABILITIES, grantsWithinManaged, listNodeGrants, parseNodeGrants, replaceNodeGrants } from "./node-grants.js";
+import { adoptOrphanChildrenOfDeletedNode, auditDelegatedLifecycle, listNodeLifecycleAudit, resolveLifecycleCaller } from "./node-lifecycle-grants.js";
+import { canManageNodeSkills, createSkillHttp, enqueueNodeSkillInstall, enqueueNodeSkillUninstall, findSkillNetwork, getNodeSkillRequestStatus, getSkillDetailHttp, listSkillHubAudit, listSkillsHttp, listTeamSkillsForNetwork, patchSkillHttp, resolveNodeSkillTarget, reviewSkillCore } from "./skillhub.js";
 import { readReportedWorkdir, workdirProjection } from "./node-workdir.js";
 import { createSessionRequest, findFreshResult, findOpenRequest, getSessionRequest, ensureSessionRequestsTable } from "./opencode-session-requests.js";
 import { userManageScope, canUserManageNode, USER_GRANT_CAPABILITIES, USER_GRANT_LEVELS, USER_GRANT_SCOPES, canGrantUserScope, listUserGrants, setUserGrant } from "./user-grants.js";
@@ -35,7 +39,7 @@ import { normalizeSessionRuntime } from "./runtime-label.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod/v4";
 import { registerTools } from "./tools.js";
-import { db, logTaskEvent, logAudit, syncScheduledRunForTask, runDeferredBootBackfills } from "./db.js";
+import { db, logTaskEvent, logAudit, syncScheduledRunForTask, runDeferredBootBackfills, secretGrantsSchemaHealth, vaultSchemaHealth } from "./db.js";
 import { ensureNetworkRulesOnce, readNetworkRules, writeNetworkRules } from "./network-rules.js";
 import { deriveTeamRulesView } from "./team-rules-status.js";
 import { recentNodeIdentityConflicts } from "./node-identity-conflict.js";
@@ -53,6 +57,7 @@ import { runtimeIsOpencode } from "./opencode-runtime.js";
 import { isHumanToken } from "./human-token.js";
 import { getMachineAlias, setMachineAlias, normalizeMachineAlias, countNodesOnHost, MACHINE_ALIAS_MAX } from "./machine-alias.js";
 import { pendingSecretRequests, clearSecretRequest } from "./secret-request-ui.js";
+import { createSecretGrants, createSecretGrantsBatch, deleteNetworkSecretWithGrants, grantCountsByVaultKey, listSecretAuditLogs, listSecretGrants, revokeSecretGrant, sweepExpiredSecretGrants, updateSecretDeliveryMode, updateSecretGroup, updateSecretMeta, vaultGrantUnsupportedReason } from "./secret-grants.js";
 import { sweepUnconfirmed } from "./acked-unconfirmed.js";
 import { notifyExpiredTasks, type ExpiredTaskRow } from "./task-expiry-notice.js";
 import { expireStaleOpenTasks } from "./task-stale-open.js";
@@ -72,19 +77,21 @@ import { broadcastVerdict, dispatchVerdict, filterBroadcastByInbox, humanOnlyVer
 import { validateAvatarUrl } from "./avatar-validate.js";
 import { narrowTags, parseStoredTags, validateDescription, validateScalarAttr } from "./node-attrs-validate.js";
 import { daemonDefaultWorkdirRoot } from "./create-node-validate.js";
-import { register, login, resolveToken, tokenRejection, isExpiredSessionToken, sessionIdleDays, listSessions, revokeSession, revokeOtherSessions, getUserNetworks, getUserAllNetworks, createNetwork, deleteNetwork, adminDeleteEmptyNetwork, renameNetwork, changePassword, issueUserToken, getUserTokenMeta, listTokens, createToken, revokeToken, getNetworkMembers, getNetworkHumans, getUserNetworkRole, addNetworkMember, adminCreateUser, listUsersWithMemberships, updateMemberRole, removeNetworkMember, createInvite, joinByInvite, createNetworkTokenForNode, type AuthUser } from "./auth.js";
+import { register, login, resolveToken, tokenRejection, isExpiredSessionToken, sessionIdleDays, listSessions, revokeSession, revokeOtherSessions, getUserNetworks, getUserAllNetworks, createNetwork, deleteNetwork, adminDeleteEmptyNetwork, renameNetwork, changePassword, issueUserToken, getUserTokenMeta, listTokens, createToken, revokeToken, getNetworkMembers, getNetworkHumans, getUserNetworkRole, getEffectiveNetworkRole, addNetworkMember, adminCreateUser, listUsersWithMemberships, updateMemberRole, removeNetworkMember, createInvite, joinByInvite, createNetworkTokenForNode, type AuthUser } from "./auth.js";
 import { abortRename, cleanupCommittedRenameSessions, commitRename, prepareRename, resolveCanonicalAlias } from "./rename.js";
 import { sharedSendDedup, buildDuplicateSendPayload } from "./send_dedup.js";
 import { clientRequestIdFromMeta, idempotentTaskId, idempotentTaskMatches, type StoredIdempotentTask } from "./task-idempotency.js";
 import { getLoginClientIp, normalizePeerIp, sharedLoginFailureLockout, sharedLoginIpRateLimiter } from "./auth_login_guard.js";
 import {
   FILE_ID_REGEX,
+  MAX_REMOTE_UPLOAD_BYTES,
   MAX_REQUEST_CONTENT_LENGTH,
   MAX_UPLOAD_BYTES,
   buildStoragePath,
   pathForExistingBlob,
   isValidCalendarBucket,
   generateFileId,
+  getDateBucket,
   getUploadsRoot,
   indexEntryPath,
   isPathInsideUploadsRoot,
@@ -99,6 +106,7 @@ import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, statSy
 import { dirname as pathDirname, join as pathJoin } from "path";
 import { startRetentionSweeper } from "./retention.js";
 import { sweepEmptyNodeRows } from "./empty-node-sweeper.js";
+import { sweepStalePendingUploads } from "./pending-upload-sweeper.js";
 import { versionStats } from "./version-stats.js";
 import { startStaleSessionSweeper } from "./stale-sweeper.js";
 import { scanNodeFailureAlerts, scanModelAuthBlockedNodes } from "./node-failure-alert.js";
@@ -117,10 +125,60 @@ import { resolveNodeCaller } from "./create-node.js";
 import { stampTaskAuthOrigin, type TaskAuthOrigin } from "./task-auth-origin.js";
 import { diagnoseTask } from "./task-diagnostic.js";
 import { listTaskLateReplies } from "./task-late-replies.js";
+import { recallTaskRecord } from "./task-recall.js";
+import { evictTaskStageMemory, overlayTaskStageFromMemory, reportTaskStageMemory } from "./task-stage-memory.js";
+import { readRulesFileResult, RULES_REQUEST_STALE_MS } from "./rules-file-result.js";
+import { clampRulesFileWaitMs, waitForRulesFileResult } from "./rules-file-waiter.js";
+import {
+  OPENCODE_V2_PROVIDER_ACK_MAX_BODY_BYTES,
+  OPENCODE_V2_PROVIDER_CLIENT_MAX_BODY_BYTES,
+  OPENCODE_V2_PROVIDER_WAIT_DEFAULT_MS,
+  ackOpenCodeV2ProviderRequest,
+  clampOpenCodeV2ProviderWaitMs,
+  createOpenCodeV2ProviderRequest,
+  pullOpenCodeV2ProviderRequest,
+  readOpenCodeV2ProviderRequest,
+  startOpenCodeV2ProviderSweepTimer,
+  waitForOpenCodeV2ProviderResult,
+} from "./opencode-v2-provider-relay.js";
 import { assertScheduledTaskBackendSupported, handleScheduledTaskRequest, startScheduledTaskScheduler } from "./scheduled-tasks.js";
 import { startDueReminderTimer } from "./requirement-due-reminders.js";
-import { clearNodeFromRequirements, handleRequirementsRequest } from "./requirements.js";
-import { readHubProviders, putHubProvider, providerWriteStatus } from "./hub-provider-config.js";
+import { clearNodeFromRequirements, conditionalJson, handleRequirementsRequest } from "./requirements.js";
+import {
+  readHubProviders,
+  putHubProvider,
+  testHubProvider,
+  readHubProviderBindings,
+  syncHubProvider,
+  providerWriteStatus,
+} from "./hub-provider-config.js";
+import {
+  deleteNetworkVoiceConfig,
+  readNetworkVoiceConfig,
+  readNetworkVoiceCredentials,
+  saveNetworkVoiceConfig,
+  voiceWriteStatus,
+} from "./voice-asr.js";
+import {
+  StorageSsrfError,
+  completeStorageUpload,
+  deleteExternalStorageObject,
+  deleteNetworkStorageConfig,
+  isAwsEc2Hostname,
+  parseStorageCallerCloud,
+  parseStorageRoutePreference,
+  presignStorageUpload,
+  readActiveNetworkStorageConfig,
+  readNetworkStorageConfig,
+  resolveStorageDownload,
+  safeStorageFetch,
+  saveNetworkStorageConfig,
+  storageWriteStatus,
+  testNetworkStorageConfig,
+  validateStorageConfigUrlsAsync,
+  verifyStorageConfigPrivateAsync,
+  type StorageRouteOptions,
+} from "./storage-relay.js";
 import { readLastConfigUpdate } from "./node-config-last-update.js";
 // #4495 —— 源目录 / 新建节点 / 复用已有 Session 的能力值。Hub 只认这几个**精确**字符串,
 // 别的值一律不投影(daemon 上报的是自由 JSON,不能把任意串透给客户端当能力)。
@@ -128,13 +186,22 @@ import { SOURCE_DIRECTORY_CAPABILITY } from "./contracts/session-source-director
 import { SOURCE_FORK_CAPABILITY } from "./contracts/session-source-transport.js";
 import { SOURCE_DELIVERY_CAPABILITY } from "./contracts/session-source-delivery.js";
 import { PROJECT_CREATE_CAPABILITY, SESSION_ATTACH_CAPABILITY } from "./contracts/session-project-create.js";
-import { readTokenUsage, tokenUsageCoverage } from "./node-token-usage.js";
+import {
+  readTokenUsage,
+  readTokenUsageByDepartment,
+  readTokenUsageByModel,
+  readTokenUsageDailySeries,
+  readTokenUsageHourly24h,
+  sumTokenUsage,
+  tokenUsageCoverage,
+} from "./node-token-usage.js";
 import { readBuildInfo } from "./build-info.js";
 import { requestProviderApplication } from "./daemon-provider-snapshots.js";
 import { requestNodeSecrets, getScopedSecrets } from "./scoped-secrets.js";
 import { readEnvTransportLog } from "./env-transport-gate.js";
 import { enforceImpactOf, normalizePeerAllowlist, normalizeToolAllowlist, restAllowlistVerdict, restRouteLabel } from "./node-permissions.js";
-import { labelRoute, mcpRouteLabel, recordRouteTiming, routeStats, setRouteCallerMasterToken, setRouteCallerTokenReader } from "./route-timing.js";
+import { labelRoute, mcpRouteLabel, recordRouteTiming, routeStats, setRouteCallerMasterToken, setRouteCallerTokenReader, takeTickRouteCosts, timedJob } from "./route-timing.js";
+import { resetRequestMemo, setRequestClientIP } from "./request-memo.js";
 import { handleExternalScheduleEditRequest } from "./external-schedule-edits.js";
 import { createNodeSessionControlRelay } from "./node-session-control.js";
 import { createSessionSourceTransport } from "./session-source-transport.js";
@@ -242,7 +309,10 @@ const SERVER_VERSION_SOURCE = RESOLVED_VERSION.source;
 // 还在跑的回 409 schedule_not_stopped(先 cancel)。
 // node_inbox_allowlist_dept:收件白名单认 dept:<department_id>(该部门及子部门里的节点和人)。
 // node_grants:节点管理授权 GET/PUT /api/nodes/:id/grants(能力 schedules × 范围 network/department/node × read/edit)。
-export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "create_node_department"] as const;
+// node_lifecycle_grants(#5975):节点独立授权创建、启停与删除节点（node_lifecycle / node_delete 独立开关 + 血缘展示 + 审计接口 GET /api/nodes/:id/lifecycle-audit）。
+// skillhub_control(#5990):SkillHub HTTP 全读写/审核 + 按节点安装/卸载门铃 + GET /api/network/team-skills 全网同步。
+// task_sender_is_node_owner(#6012):Hub 剥离客户端伪造的 meta.sender_is_node_owner 并权威落布尔值(含无主节点显式 false),节点据此判定可信本机直读。
+export const HUB_HEALTH_CAPABILITIES = ["status_node_id", "node_permission_mode", "chat_groups", "node_inbox_allowlist", "scheduled_task_purge", "node_inbox_allowlist_dept", "node_grants", "node_lifecycle_grants", "create_node_department", "storage_relay", "skillhub_control", "task_sender_is_node_owner"] as const;
 
 // In-memory log ring buffer — last N lines streamed via /api/server-logs.
 // Wraps console.log/info/warn/error so EVERY existing log call lands here
@@ -298,12 +368,146 @@ function sweepStaleRateLimits(): void {
 }
 
 // ── Factory: 每个请求创建新的 McpServer（stateless 模式）──
-function createServer(clientIP?: string, enforceNetworkId?: string | null, enforceUserId?: string | null, callerAlias?: string | null, callerTokenIsNetwork = false, callerTokenId?: string | null, includeProtocolTools = false, callerIdentityRejected = false): McpServer {
+//
+// 2026-11-23 —— 生产卡顿归因：`createServer()` 每条 /mcp 请求都要新建一次 McpServer，
+// 把 105 个工具（含 zod → JSON Schema 转换）重新注册一遍。本地 455 会话库实测：
+// 只发 JSON-RPC `ping`（完全不跑任何工具）也要 ~30 ms CPU/请求，而普通 REST
+// （/api/session-requests、/health）只有 1–1.3 ms。线上 ≈28 req/s 的 /mcp 洪峰下，
+// 光这一项就 ≈840 ms/s，正好对上「主线程吃满一个核 + 每 3–5 秒停顿一次」。
+// ⇒ 按调用方上下文缓存**已注册好工具的 McpServer**，复用时只 connect/handleRequest/close。
+//   缓存键由 createServer 的**同一个入参对象**生成（见 CREATE_SERVER_FIELDS），池子有上限，
+//   拿不到就现建，所以行为与「每次新建」一致，只是跳过重复注册。
+//   `COMMHUB_MCP_SERVER_POOL=0` 一键退回旧行为（每次新建，不复用），线上出问题不必回滚版本。
+export type CreateServerOptions = {
+  /** 令牌绑定的网络（节点令牌/网络令牌），工具层据此收窄读范围。 */
+  enforceNetworkId: string | null | undefined;
+  /** 令牌代表的用户（人类令牌）。 */
+  enforceUserId: string | null | undefined;
+  /** 令牌代表的节点别名（节点令牌）。 */
+  callerAlias: string | null | undefined;
+  /** 令牌是不是节点令牌（决定 from 身份与工具可见性）。 */
+  callerTokenIsNetwork: boolean;
+  /** 令牌 id：工具层用它判「这条收件箱是不是我自己的」。 */
+  callerTokenId: string | null | undefined;
+  /** 是否额外列出协议工具（X-Anet-Tools: all）。 */
+  includeProtocolTools: boolean;
+  /** 令牌自称的节点身份与绑定不符（已拒绝）。 */
+  callerIdentityRejected: boolean;
+};
+
+/**
+ * 缓存键的字段清单 = CreateServerOptions 的**全部**字段。
+ * 加参数却忘了加进键里，会让「A 的实例服务 B 的请求」——所以键从这一份清单生成，
+ * 并有一条断言把「对象字段数/字段名」和这份清单钉在一起（见 mcp-server-pool-http.test.ts）。
+ */
+export const CREATE_SERVER_FIELDS = [
+  "enforceNetworkId", "enforceUserId", "callerAlias",
+  "callerTokenIsNetwork", "callerTokenId", "includeProtocolTools", "callerIdentityRejected",
+] as const;
+
+/** 池子上限：`COMMHUB_MCP_SERVER_POOL_MAX` 可调；每实例内存见 PR 描述。 */
+function serverPoolMax(): number {
+  const raw = Number(process.env.COMMHUB_MCP_SERVER_POOL_MAX);
+  return Number.isFinite(raw) && raw > 0 ? Math.min(Math.round(raw), 4096) : 64;
+}
+
+/**
+ * 复用池开关。**默认关闭**（未设置 = 旧行为：每次新建）。
+ * 2026-11-23 负责人定：首版发版本身零行为变化，线上由启动脚本显式 `COMMHUB_MCP_SERVER_POOL=1` 打开；
+ * 出问题去掉这一行重启即可。`0/false/off` 也都表示关闭。
+ */
+function serverPoolEnabled(): boolean {
+  const raw = (process.env.COMMHUB_MCP_SERVER_POOL ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "on" || raw === "yes";
+}
+
+/** key → 空闲实例栈；`lruKeys` 按「最近一次放回」排序（队尾最新），淘汰从队头取。 */
+const idleByKey = new Map<string, McpServer[]>();
+const lruKeys: string[] = [];
+let serverPoolSize = 0;
+let serverCreated = 0;
+let serverReused = 0;
+let serverEvicted = 0;
+
+function dropKey(key: string): void {
+  idleByKey.delete(key);
+  const i = lruKeys.indexOf(key);
+  if (i >= 0) lruKeys.splice(i, 1);
+}
+
+/** 淘汰最久没被用过的那个 key 的一个实例（LRU）；返回是否真的淘汰了。 */
+function evictOldest(): boolean {
+  while (lruKeys.length) {
+    const key = lruKeys[0];
+    const list = idleByKey.get(key);
+    if (!list || !list.length) { dropKey(key); continue; }
+    list.pop();
+    serverPoolSize--;
+    serverEvicted++;
+    if (!list.length) dropKey(key);
+    else {
+      // 这个 key 还有实例，但这一台被淘汰了 —— 把 key 移到队尾（它刚被处理过）
+      lruKeys.shift(); lruKeys.push(key);
+    }
+    return true;
+  }
+  return false;
+}
+
+/** 键 = 清单里的字段按固定顺序取值（与 createServer 是同一个对象，不会漏字段）。 */
+export function poolKeyOf(o: CreateServerOptions): string {
+  return JSON.stringify(CREATE_SERVER_FIELDS.map(f => o[f]));
+}
+
+/** 取一台该上下文可用的 McpServer：池里有空闲的就复用，没有就新建。 */
+function acquireServer(opts: CreateServerOptions): { server: McpServer; key: string } {
+  const key = poolKeyOf(opts);
+  if (!serverPoolEnabled()) { serverCreated++; return { server: createServer(opts), key }; }
+  const list = idleByKey.get(key);
+  const server = list && list.length ? list.pop()! : null;
+  if (server) {
+    serverPoolSize--; serverReused++;
+    if (!list!.length) dropKey(key);
+    else { const i = lruKeys.indexOf(key); if (i >= 0) { lruKeys.splice(i, 1); lruKeys.push(key); } }
+    return { server, key };
+  }
+  serverCreated++;
+  return { server: createServer(opts), key };
+}
+
+/** 一次请求结束后把 server 放回池（超过上限就丢弃，交给 GC）。 */
+function releaseServer(key: string, server: McpServer): void {
+  if (!serverPoolEnabled()) return;
+  // 每次放回时重读上限：运维可以热调 env（下次释放生效）。
+  // 满了就先淘汰最久没用的一个 key（LRU）——否则先到的 64 个身份会永久占坑，
+  // 线上 455 个会话的其余身份永远拿不到复用。
+  while (serverPoolSize >= serverPoolMax() && evictOldest()) { /* 继续淘汰到低于上限 */ }
+  if (serverPoolSize >= serverPoolMax()) return; // 池子里一个都淘汰不掉（理论上不会）
+  const list = idleByKey.get(key);
+  if (list) list.push(server);
+  else { idleByKey.set(key, [server]); lruKeys.push(key); }
+  serverPoolSize++;
+}
+
+/**
+ * 这台实例能不能回池：只有「正常应答（非 5xx）」才算状态可信。
+ * 抛异常的那条路径根本走不到这里（catch 里直接丢弃）。
+ */
+export function shouldPoolServer(res: { status: number } | null | undefined): boolean {
+  return !!res && res.status < 500;
+}
+
+/** 只读：池子/复用计数（只观测，不参与任何决策）。 */
+export function mcpServerPoolStats(): { pooled: number; created: number; reused: number; evicted: number; max: number; enabled: boolean } {
+  return { pooled: serverPoolSize, created: serverCreated, reused: serverReused, evicted: serverEvicted, max: serverPoolMax(), enabled: serverPoolEnabled() };
+}
+
+export function createServer(o: CreateServerOptions): McpServer {
   const server = new McpServer({
     name: "commhub",
     version: "0.5.0",
   });
-  registerTools(server, clientIP, enforceNetworkId, enforceUserId, callerAlias, callerTokenIsNetwork, callerTokenId, { includeProtocol: includeProtocolTools }, callerIdentityRejected);
+  registerTools(server, undefined, o.enforceNetworkId, o.enforceUserId, o.callerAlias, o.callerTokenIsNetwork, o.callerTokenId, { includeProtocol: o.includeProtocolTools }, o.callerIdentityRejected);
   return server;
 }
 
@@ -544,12 +748,31 @@ const nodeTargetVerdict = (targetNodeId: string) => (id: NodeIdentity): Verdict 
  *     原有的 canRestWriteNetwork / canRestWriteNodeSecurity 等判定已经够了；
  *   · 部门范围管理者访问范围外（或无部门）的节点 ⇒ 403 out_of_scope（不是 404，不装作不存在）。
  */
-function userDeptScopeDenied(req: Request, restAuth: { userId?: string | null; networkId: string | null } | null, node: { network_id?: string | null; department_id?: string | null }): Response | null {
+/** #5975 防孤儿：授出 node_lifecycle 的人类授权人（非 viewer）可直接管理其代理创建的子节点。 */
+function isActiveGrantorHuman(
+  auth: { userId?: string | null; networkId: string | null } | null,
+  createdByGrantBy: string | null | undefined,
+  role: string | null,
+  hubAdmin = false,
+): boolean {
+  return !!(
+    auth?.userId
+    && !auth.networkId
+    && createdByGrantBy
+    && createdByGrantBy === auth.userId
+    && (hubAdmin || (role && role !== "viewer"))
+  );
+}
+
+function userDeptScopeDenied(req: Request, restAuth: { userId?: string | null; networkId: string | null; isNodeChild?: boolean } | null, node: { network_id?: string | null; department_id?: string | null; created_by_grant_by?: string | null }): Response | null {
   if (!restAuth?.userId || restAuth.networkId) return null;
   const netId = node.network_id;
   if (!netId) return null;
-  const role = getUserNetworkRole(restAuth.userId, netId);
-  if (role === "owner" || role === "admin") return null;
+  const role = restCallerNetworkRole(restAuth, netId);
+  // 2026-11-26（cc123）：管理员也要收窄 —— App 的「管理范围：仅某部门」卡片只对管理员显示，
+  // 原来这里放行全部 admin，等于这项设置从来不生效。没有任何部门授权的管理员（默认）仍是全网。
+  if (role === "owner") return null;
+  if (isActiveGrantorHuman(restAuth, node.created_by_grant_by, role)) return null;
   const scope = userManageScope(netId, restAuth.userId);
   if (canUserManageNode(scope, node.department_id ?? null)) return null;
   return withCors(req, Response.json({ ok: false, error: "out_of_scope", message: "this node is outside the departments you manage" }, { status: 403 }));
@@ -576,12 +799,27 @@ function requireTmuxAccess(req: Request, server?: any): Response | null {
 }
 
 // Extract user + network + token-binding identity from request token.
-function resolveRequestAuth(req: Request, options: RequestTokenOptions = {}): { userId: string; networkId: string | null; username: string; tokenName: string | null; tokenId: string | null } | null {
+// #5975 红线 ①：isNodeChild 在鉴权源头统一携带，供 restCallerNetworkRole / network-scope.ts 统一封顶。
+function resolveRequestAuth(req: Request, options: RequestTokenOptions = {}): { userId: string; networkId: string | null; username: string; tokenName: string | null; tokenId: string | null; isNodeChild: boolean } | null {
   const token = requestToken(req, options);
   if (!token) return null;
   const resolved = resolveToken(token);
   if (!resolved) return null;
-  return { userId: resolved.user.user_id, networkId: resolved.networkId, username: resolved.user.username, tokenName: resolved.tokenName, tokenId: resolved.tokenId };
+  return { userId: resolved.user.user_id, networkId: resolved.networkId, username: resolved.user.username, tokenName: resolved.tokenName, tokenId: resolved.tokenId, isNodeChild: !!resolved.isNodeChild };
+}
+
+function restCallerNetworkRole(
+  auth: { userId?: string | null; isNodeChild?: boolean } | null | undefined,
+  networkId: string | null | undefined,
+): string | null {
+  return getEffectiveNetworkRole(auth, networkId);
+}
+
+function resolvedCallerNetworkRole(
+  resolved: { user: { user_id: string }; isNodeChild?: boolean } | null | undefined,
+  networkId: string | null | undefined,
+): string | null {
+  return resolved ? getEffectiveNetworkRole({ userId: resolved.user.user_id, isNodeChild: resolved.isNodeChild }, networkId) : null;
 }
 
 function resolveSideThreadActor(req: Request, auth: ReturnType<typeof resolveRequestAuth>, isAdmin: boolean): SideThreadActor | null {
@@ -639,6 +877,41 @@ export function resolvePrincipal(req: Request, options: RequestTokenOptions = {}
 // the shape the authz helper reasons about. Every `typeof` narrowing for
 // these two fields lives here and nowhere else, so the authz rules can be
 // read as rules rather than as string-checks.
+function resolveCallerStorageRoute(
+  req: Request,
+  url: URL,
+  authCtx: { tokenId?: string; networkId?: string | null } | null,
+): StorageRouteOptions {
+  const routePreference = parseStorageRoutePreference(
+    req.headers.get("x-anet-storage-route") ?? url.searchParams.get("storage_route"),
+  );
+  let callerCloud = parseStorageCallerCloud(req.headers.get("x-anet-caller-cloud"));
+  if (!callerCloud && authCtx?.networkId && authCtx.tokenId) {
+    try {
+      const tok = db.get<{ bound_node_id: string | null }>(
+        "SELECT bound_node_id FROM api_tokens WHERE token_id = ?1",
+        authCtx.tokenId,
+      );
+      if (tok?.bound_node_id) {
+        const sess = db.get<{ hostname: string | null }>(
+          "SELECT hostname FROM sessions WHERE node_id = ?1 AND network_id = ?2 ORDER BY last_seen_at DESC LIMIT 1",
+          tok.bound_node_id,
+          authCtx.networkId,
+        );
+        if (isAwsEc2Hostname(sess?.hostname)) {
+          callerCloud = "aws";
+        }
+      }
+    } catch {
+      /* best-effort routing hint; never break upload/download */
+    }
+  }
+  return {
+    ...(callerCloud ? { callerCloud } : {}),
+    routePreference,
+  };
+}
+
 export function normalizeEntry(
   entry: { owner_id?: unknown; network_id?: unknown; scope?: unknown },
 ): { ownerId: string | null; networkId: string | null; dmScoped?: true } {
@@ -1105,8 +1378,8 @@ function corsHeaders(req: Request): Record<string, string> {
   const allowed = normalized && CORS_ORIGINS.includes(normalized) ? normalized : "";
   return {
     "Access-Control-Allow-Origin": allowed,
-    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-ANet-Caller-Cloud, X-ANet-Storage-Route",
     "Access-Control-Max-Age": "86400",
   };
 }
@@ -1320,7 +1593,7 @@ export function statusFromReasons(reasons: readonly string[]): "ok" | "degraded"
  *    ⇒ 这份常量是**断言的靶子**，不是运行时唯一入口。
  *    两者的关系由 health-status-reasons.test.ts 断言（集合相等 + 生产者数 == 值数）。
  */
-export const STATUS_REASONS = ["db_unreadable", "license_unreadable"] as const;
+export const STATUS_REASONS = ["db_unreadable", "license_unreadable", "secret_grants_schema_degraded", "vault_schema_degraded"] as const;
 
 export const HEALTH_FIELD_META: Readonly<Record<string, HealthFieldMeta>> = {
   // ── gauge：聚合 / 粗标签 ─────────────────────────────────────────────
@@ -1365,6 +1638,9 @@ export const HEALTH_FIELD_META: Readonly<Record<string, HealthFieldMeta>> = {
   sessions_count: { class: "gauge", granularity: "level" },
   sse_connections: { class: "gauge", granularity: "level" },
   mcp_inflight: { class: "gauge", granularity: "level" },
+  // 2026-11-23 —— McpServer 复用池读数（pooled/created/reused/evicted/max/enabled）。
+  // 只给运维看命中率；不进匿名白名单。
+  mcp_server_pool: { class: "gauge", granularity: "level" },
   mcp_inflight_peak: { class: "gauge", granularity: "cumulative" },
   event_loop: { class: "gauge", granularity: "cumulative" },
   // #3271 —— 聚合计数：规模/强度，不含拓扑（by_node 留在鉴权投影里）。
@@ -2027,6 +2303,7 @@ export function patrolExpiredTasks(): void {
     if (expired.length > 0) {
       console.log(`[patrol] expired ${expired.length} stale task(s)`);
       for (const task of expired) {
+        evictTaskStageMemory(task.network_id, task.task_id);
         logTaskEvent(task.task_id, null, "expired", "patrol");
         // #3271 —— 只数「**从未取走**」那一批（consumed_at 为空）。
         // 取走过但没回报完成的（consumed_at < expires_at）不是「没人取」，把它们算进来，
@@ -2046,7 +2323,10 @@ export function patrolExpiredTasks(): void {
     const offlineDropped = expireDeliveredToOfflineTargets();
     if (offlineDropped.length > 0) {
       console.log(`[patrol] expired ${offlineDropped.length} task(s) queued to an offline target (#2668)`);
-      for (const task of offlineDropped) logTaskEvent(task.task_id, "delivered", "expired", "patrol");
+      for (const task of offlineDropped) {
+        evictTaskStageMemory(task.network_id, task.task_id);
+        logTaskEvent(task.task_id, "delivered", "expired", "patrol");
+      }
       const notices = notifyExpiredTasks(offlineDropped as any);
       if (notices.length > 0) console.log(`[patrol] sent ${notices.length} offline-expiry notice(s)`);
     }
@@ -2058,6 +2338,7 @@ export function patrolExpiredTasks(): void {
   // (task-stale-open.ts). Its own try: a failure here must not hide the TTL phase.
   try {
     const stale = expireStaleOpenTasks();
+    for (const task of stale) evictTaskStageMemory(task.network_id, task.task_id);
     if (stale.length > 0) console.log(`[patrol] closed ${stale.length} stale acked/running task(s) (#519)`);
   } catch (e: any) {
     console.error(`[patrol] stale-open phase failed: ${e?.message || e}`);
@@ -2175,6 +2456,21 @@ return Bun.serve({
           callerIdentityRejected = true;
         }
       }
+      // 2026-11-23 —— GET /mcp 是 SDK 的 standalone SSE 流。这个 Hub 是 stateless 的
+      // （transport 每请求新建、响应后即 close），所以这条流**从来不会推任何东西**：
+      // 客户端连上就断、断完再连 —— 线上实测 8 次/秒，每条还先建一台 McpServer（105 个工具）。
+      // MCP 规范允许服务端用 405 表示「本端点不提供 SSE 流」，SDK 客户端对 405 的处理是
+      // 「正常情况、直接返回、不报错不重连」（client/streamableHttp.js `openSseStream`），
+      // 所以这里统一回 405，且发生在建实例之前。
+      // 对老 agent-node 的影响：它们现在拿到的本来就是「立刻关闭的流」（等价无推送），换成 405
+      // 只会让它们安静下来（不再反复重连），不会丢任何消息 —— 消息走 /events/:session 与轮询。
+      if (req.method === "GET") {
+        return withCors(req, Response.json({
+          jsonrpc: "2.0",
+          error: { code: -32000, message: "Method Not Allowed: this stateless Hub does not expose an MCP SSE stream; use /events/:session" },
+          id: null,
+        }, { status: 405, headers: { Allow: "POST, DELETE" } }));
+      }
       // #2363 —— 在飞计数：从进入 /mcp 到 MCP server 关闭。Hub 的内存与“同时在飞的
       // 请求数”成正比（隔离实测 ≈1.2–1.4 MB/条；顺序 54 条/秒时 RSS 完全平稳），
       // 所以这个数比 req/s 更能解释 RSS 尖峰。只观测，不拦请求。
@@ -2202,17 +2498,40 @@ return Bun.serve({
         labelRoute(req, mcpParsedBody === undefined ? "?" : mcpRouteLabel(mcpParsedBody));
       }
       // #478:tools/list 按调用者过滤;X-Anet-Tools: all / ?tools=all 时节点令牌也列出协议工具。
-      const mcpServer = createServer(clientIP, enforceNetId, authCtx?.userId || null, callerAlias, !!token?.startsWith("ntok_"), authCtx?.tokenId || null, wantsAllTools(req, url), callerIdentityRejected);
+      // 复用池的键由这同一个对象生成（CREATE_SERVER_FIELDS = 全部字段，见 createServer 上方注释）。
+      // 调用方 IP 不进池子的键（见 request-memo.ts setRequestClientIP），每个请求单独设置。
+      const { server: mcpServer, key: mcpServerKey } = acquireServer({
+        enforceNetworkId: enforceNetId,
+        enforceUserId: authCtx?.userId || null,
+        callerAlias,
+        callerTokenIsNetwork: !!token?.startsWith("ntok_"),
+        callerTokenId: authCtx?.tokenId || null,
+        includeProtocolTools: wantsAllTools(req, url),
+        callerIdentityRejected,
+      });
       let response: Response;
+      let poolEligible = true;
       try {
+        // 池子复用同一实例 ⇒ 上一请求的权限/身份缓存必须清零（见 request-memo.ts）。
+        resetRequestMemo(mcpServer);
+        setRequestClientIP(mcpServer, clientIP);
         await mcpServer.connect(transport);
         response = await transport.handleRequest(req, mcpParsedBody === undefined ? undefined : { parsedBody: mcpParsedBody });
+        // 服务端错误（5xx）说明这台实例状态不明 ⇒ 不回池，交给 GC。
+        poolEligible = shouldPoolServer(response);
       } catch (e) {
         settleMcpInflight();
-        throw e;
+        throw e; // 抛异常路径：实例直接丢弃，不回池
       }
-      // Disconnect after response to prevent McpServer leak
-      setImmediate(() => { mcpServer.close().catch(() => {}).finally(settleMcpInflight); });
+      // Disconnect after response to prevent McpServer leak（复用池：close 之后 _transport 会清空，
+      // 所以这台 server 可以接着服务下一次同上下文请求；不 close 会造成 Handler 泄漏）。
+      // 只有 close 成功、且这次不是 5xx 才放回池子：状态不明的实例宁可丢给 GC 也不要复用。
+      setImmediate(() => {
+        mcpServer.close()
+          .then(() => { if (poolEligible) releaseServer(mcpServerKey, mcpServer); })
+          .catch(() => {})
+          .finally(settleMcpInflight);
+      });
       // #426: the MCP SDK's WebStandardStreamableHTTPServerTransport builds
       // its own Response with `Content-Type: text/event-stream` (or
       // `application/json` for JSON-mode) but WITHOUT charset. Legacy
@@ -2251,7 +2570,7 @@ return Bun.serve({
       if (!authCtx) {
         return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 403 }));
       }
-      const observerRole = getUserNetworkRole(authCtx.userId, observedNetId);
+      const observerRole = restCallerNetworkRole(authCtx, observedNetId);
       if (!observerRole) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
@@ -2313,7 +2632,7 @@ return Bun.serve({
       if (!networkId) {
         return withCors(req, Response.json({ ok: false, error: "network_id required" }, { status: 400 }));
       }
-      const role = getUserNetworkRole(authCtx.userId, networkId);
+      const role = restCallerNetworkRole(authCtx, networkId);
       if (!role) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
@@ -2348,7 +2667,7 @@ return Bun.serve({
         if (!authCtx || !scopedNetId) {
           return withCors(req, Response.json({ ok: false, error: "network-scoped token required for SSE" }, { status: 403 }));
         }
-        const role = getUserNetworkRole(authCtx.userId, scopedNetId);
+        const role = restCallerNetworkRole(authCtx, scopedNetId);
         if (!role) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
         const session = db.get<any>(
           "SELECT 1 FROM sessions WHERE alias = ?1 AND network_id = ?2",
@@ -2416,7 +2735,7 @@ return Bun.serve({
           error: "network_id required (utok has no implicit network; pass ?network_id=<id>)"
         }, { status: 403 }));
       }
-      const utokRole = getUserNetworkRole(authCtx.userId, scopedNetId);
+      const utokRole = restCallerNetworkRole(authCtx, scopedNetId);
       if (!utokRole) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
@@ -2959,7 +3278,7 @@ return Bun.serve({
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       const netId = decodeURIComponent(networkRulesMatch[1]);
       const hubAdmin = resolved.user.role === "admin";
-      const role = getUserNetworkRole(resolved.user.user_id, netId);
+      const role = resolvedCallerNetworkRole(resolved, netId);
       ensureNetworkRulesOnce(db);
       if (req.method === "GET") {
         // A node token resolves to the human who created it, which may be a hub
@@ -3010,7 +3329,7 @@ return Bun.serve({
       const groupId = groupsMatch[2] ? decodeURIComponent(groupsMatch[2]) : null;
       const membersPath = !!groupsMatch[3];
       const hubAdmin = resolved.user.role === "admin";
-      const callerRole = getUserNetworkRole(resolved.user.user_id, netId);
+      const callerRole = resolvedCallerNetworkRole(resolved, netId);
       // 受限成员(以及普通成员)看不到组列表:他们只需要看到最终能访问的 Agent。
       if (!hubAdmin && callerRole !== "owner" && callerRole !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
@@ -3077,7 +3396,7 @@ return Bun.serve({
       const netId = decodeURIComponent(taskGrantsMatch[1]);
       const targetUid = decodeURIComponent(taskGrantsMatch[2]);
       const hubAdmin = resolved.user.role === "admin";
-      const callerRole = getUserNetworkRole(resolved.user.user_id, netId);
+      const callerRole = resolvedCallerNetworkRole(resolved, netId);
       if (!hubAdmin && callerRole !== "owner" && callerRole !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
       }
@@ -3120,7 +3439,7 @@ return Bun.serve({
       const netId = decodeURIComponent(grantsMatch[1]);
       const targetUid = decodeURIComponent(grantsMatch[2]);
       const hubAdmin = resolved.user.role === "admin";
-      const callerRole = getUserNetworkRole(resolved.user.user_id, netId);
+      const callerRole = resolvedCallerNetworkRole(resolved, netId);
       if (!hubAdmin && callerRole !== "owner" && callerRole !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
       }
@@ -3186,7 +3505,7 @@ return Bun.serve({
       const notMember = () => withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       if (resolved.networkId && resolved.networkId !== netId) return notMember();
       const hubAdmin = isHubAdminCredential(resolved);
-      const role = resolved.networkId ? null : getUserNetworkRole(resolved.user.user_id, netId);
+      const role = resolved.networkId ? null : resolvedCallerNetworkRole(resolved, netId);
       if (!hubAdmin && !role && !resolved.networkId) return notMember();
       if (!db.get("SELECT 1 AS x FROM networks WHERE network_id = ?1", netId)) return withCors(req, Response.json({ ok: false, error: "network_not_found" }, { status: 404 }));
       const canManage = hubAdmin || (!resolved.networkId && (role === "owner" || role === "admin"));
@@ -3224,7 +3543,7 @@ return Bun.serve({
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       const netId = decodeURIComponent(humansMatch[1]);
       if (resolved.networkId && resolved.networkId !== netId) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
-      if (resolved.user.role !== "admin" && !getUserNetworkRole(resolved.user.user_id, netId)) {
+      if (resolved.user.role !== "admin" && !resolvedCallerNetworkRole(resolved, netId)) {
         return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       }
       const humans = getNetworkHumans(netId);
@@ -3249,7 +3568,7 @@ return Bun.serve({
       const netId = decodeURIComponent((deptMatch ?? memberDeptMatch ?? deptSubMatch ?? nodeDeptMatch)![1]);
       if (resolved.networkId && resolved.networkId !== netId) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       const hubAdmin = isHubAdminCredential(resolved);
-      const role = resolved.networkId ? null : getUserNetworkRole(resolved.user.user_id, netId);
+      const role = resolved.networkId ? null : resolvedCallerNetworkRole(resolved, netId);
       if (!hubAdmin && !role && !resolved.networkId) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       if (!db.get("SELECT 1 AS x FROM networks WHERE network_id = ?1", netId)) return withCors(req, Response.json({ ok: false, error: "network_not_found" }, { status: 404 }));
       const canManage = hubAdmin || (!resolved.networkId && (role === "owner" || role === "admin"));
@@ -3438,7 +3757,7 @@ return Bun.serve({
       if (resolved.networkId) return withCors(req, Response.json({ ok: false, error: "humans_only" }, { status: 403 }));
       const netId = decodeURIComponent(chatGroupsMatch[1]);
       const hubAdmin = isHubAdminCredential(resolved);
-      const role = getUserNetworkRole(resolved.user.user_id, netId);
+      const role = resolvedCallerNetworkRole(resolved, netId);
       if (!hubAdmin && !role) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
       const canManage = hubAdmin || role === "owner" || role === "admin";
       const gid = chatGroupsMatch[2] ? decodeURIComponent(chatGroupsMatch[2]) : null;
@@ -3528,22 +3847,26 @@ return Bun.serve({
     // ── V3.13: Network members + invites ──
     const membersMatch = url.pathname.match(/^\/api\/networks\/([^/]+)\/members(?:\/([^/]+))?$/);
     if (membersMatch) {
+      const netId = membersMatch[1];
+      const targetUid = membersMatch[2];
+      const membersMethodAllowed = targetUid
+        ? (req.method === "PUT" || req.method === "DELETE")
+        : (req.method === "GET" || req.method === "POST");
+      if (membersMethodAllowed) {
       const token = req.headers.get("Authorization")?.replace("Bearer ", "") || url.searchParams.get("token");
       if (!token) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       const resolved = resolveToken(token);
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "invalid token", ...(tokenRejection(token) ?? {}) }, { status: 401 }));
       if (isNodeCredential(resolved)) return userTokenRequired(req);
-      const netId = membersMatch[1];
-      const targetUid = membersMatch[2];
-      const callerRole = getUserNetworkRole(resolved.user.user_id, netId);
+      const callerRole = resolvedCallerNetworkRole(resolved, netId);
       if (!callerRole) return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
 
-      if (req.method === "GET") {
+      if (req.method === "GET" && !targetUid) {
         if (!["owner", "admin"].includes(callerRole)) return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
         const members = getNetworkMembers(netId);
         return withCors(req, Response.json({ ok: true, members }));
       }
-      if (req.method === "POST") {
+      if (req.method === "POST" && !targetUid) {
         if (!["owner", "admin"].includes(callerRole)) return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
         const body = await req.json() as any;
         // agent_access 缺省 'granted'(新成员看不到任何 Agent);owner/admin 可显式传 'all' 加一个完全信任的成员。
@@ -3560,7 +3883,11 @@ return Bun.serve({
       }
       if (req.method === "PUT" && targetUid) {
         if (callerRole !== "owner") return withCors(req, Response.json({ ok: false, error: "owner required" }, { status: 403 }));
-        const body = await req.json() as any;
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 }));
+        }
         const result = updateMemberRole(netId, targetUid, body.role);
         if (result.ok) {
           logAudit(resolved.user.user_id, resolved.user.username, "member_role_changed", "network", netId, `${targetUid} → ${body.role}`, undefined, netId);
@@ -3577,6 +3904,7 @@ return Bun.serve({
         }
         return withCors(req, Response.json(result, { status: result.ok ? 200 : 400 }));
       }
+      }
     }
 
     if (url.pathname.match(/^\/api\/networks\/([^/]+)\/invite$/) && req.method === "POST") {
@@ -3586,7 +3914,7 @@ return Bun.serve({
       if (!resolved) return withCors(req, Response.json({ ok: false, error: "invalid token", ...(tokenRejection(token) ?? {}) }, { status: 401 }));
       if (isNodeCredential(resolved)) return userTokenRequired(req);
       const netId = url.pathname.split("/")[3];
-      const callerRole = getUserNetworkRole(resolved.user.user_id, netId);
+      const callerRole = resolvedCallerNetworkRole(resolved, netId);
       if (!callerRole || !["owner", "admin"].includes(callerRole)) {
         return withCors(req, Response.json({ ok: false, error: "owner/admin required" }, { status: 403 }));
       }
@@ -3663,7 +3991,7 @@ return Bun.serve({
       const network = db.get<any>(`SELECT ${NETWORK_REST_SELECT} FROM networks WHERE network_id = ?1`, networkId);
       if (!network) return withCors(req, Response.json({ ok: false, error: "network not found" }, { status: 404 }));
       // Membership check: must be a member or system admin
-      const viewerRole = getUserNetworkRole(resolved.user.user_id, networkId);
+      const viewerRole = resolvedCallerNetworkRole(resolved, networkId);
       if (resolved.networkId && resolved.networkId !== networkId) {
         return withCors(req, Response.json({ ok: false, error: "access denied" }, { status: 403 }));
       }
@@ -3845,6 +4173,8 @@ return Bun.serve({
       const statusReasons: string[] = [];
       if (!dbReadable) statusReasons.push("db_unreadable");
       if (licenseQueryFailed) statusReasons.push("license_unreadable");
+      if (!secretGrantsSchemaHealth.ok) statusReasons.push("secret_grants_schema_degraded");
+      if (!vaultSchemaHealth.ok) statusReasons.push("vault_schema_degraded");
       const body: Record<string, unknown> = {
         ok: true,
         // 200 是**承诺**（watchdog 契约），不等于「健康」。健康与否放在 body 里：
@@ -3869,6 +4199,8 @@ return Bun.serve({
         // 而 `sse_connections` 只反映长连接，看不到“同秒打进来的一批请求”。
         mcp_inflight: getMcpInflightStats().inflight,
         mcp_inflight_peak: getMcpInflightStats().peak,
+        // 2026-11-23 —— McpServer 复用池读数（负责人要看命中率）。enabled=false 时 created 只增不复用。
+        mcp_server_pool: mcpServerPoolStats(),
         // #2614 —— 事件循环停顿。`mcp_inflight` 只能说明“有多少请求在排队”，
         // 说明不了“服务端为什么卡”。这里给出停顿本身：max_gap_ms 是进程内
         // 单次 tick 的最大间隔（正常 ≈250ms），recent_stalls 保留最近 20 次
@@ -4049,6 +4381,76 @@ return Bun.serve({
       return withCors(req, healthRes);
     }
 
+    // ── REST: ephemeral remote task progress stage push (#6007, memory-only, ZERO DB writes) ──
+    // Handled before generic requireAuth/resolveRequestAuth so high-frequency progress updates
+    // never execute `UPDATE api_tokens SET last_used_at` on SQLite/PG.
+    const taskStageMatch = url.pathname.match(/^\/api\/tasks?\/([^/]+)\/stage$/);
+    if (taskStageMatch && req.method === "POST") {
+      const rawStageToken = requestToken(req, { allowQueryToken: false });
+      if (!rawStageToken) {
+        return withCors(req, Response.json({ ok: false, error: "auth_required" }, { status: 401 }));
+      }
+      const stageAuth = resolveToken(rawStageToken, { touchLastUsed: false });
+      if (!stageAuth) {
+        const rej = tokenRejection(rawStageToken);
+        return withCors(req, Response.json(
+          rej ? { ok: false, error: rej.reason, hint: rej.hint } : { ok: false, error: "auth_required" },
+          { status: 401 },
+        ));
+      }
+      if (!stageAuth.networkId || !stageAuth.tokenId) {
+        return withCors(req, Response.json({ ok: false, error: "node_token_required" }, { status: 403 }));
+      }
+      const TASK_STAGE_MAX_BODY_BYTES = 4_096;
+      const contentLenHeader = Number(req.headers.get("content-length") ?? "");
+      if (Number.isFinite(contentLenHeader) && contentLenHeader > TASK_STAGE_MAX_BODY_BYTES) {
+        return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        const rawBody = await req.text();
+        if (Buffer.byteLength(rawBody, "utf8") > TASK_STAGE_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413 }));
+        }
+        const parsed = JSON.parse(rawBody);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>;
+        }
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+      }
+      let taskId = "";
+      try {
+        taskId = decodeURIComponent(taskStageMatch[1] ?? "");
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_task_id" }, { status: 400 }));
+      }
+      const outcome = reportTaskStageMemory({
+        tokenId: stageAuth.tokenId,
+        networkId: stageAuth.networkId,
+        nodeToken: Boolean(stageAuth.networkId),
+        taskId,
+        stage: body.stage,
+        detail: body.detail,
+        stepCount: body.step_count,
+      });
+      if (!outcome.ok) {
+        return withCors(req, Response.json(
+          { ok: false, error: outcome.error, ...(outcome.task_id ? { task_id: outcome.task_id } : {}) },
+          { status: outcome.httpStatus },
+        ));
+      }
+      return withCors(req, Response.json({
+        ok: true,
+        ...(outcome.ignored ? { ignored: true } : {}),
+        task_id: outcome.task_id,
+        stage: outcome.stage,
+        ...(outcome.detail ? { detail: outcome.detail } : {}),
+        step_count: outcome.step_count,
+        stage_updated_at: outcome.stage_updated_at,
+      }));
+    }
+
     // ── All REST /api endpoints require auth (if token configured) ──
     const authErr = requireAuth(req);
     if (authErr) return withCors(req, authErr);
@@ -4174,17 +4576,17 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "invalid_permission_mode", message: `mode must be one of ${NODE_PERMISSION_MODES.join(", ")}` }, { status: 400 }));
       }
       const nodeRef = decodeURIComponent(permModeMatch[1]);
-      const node = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; permission_mode: string | null }>(
-        "SELECT node_id, network_id, owner_user_id, permission_mode FROM nodes WHERE node_id = ?1", nodeRef);
-      const role = node?.network_id ? getUserNetworkRole(restAuth.userId, node.network_id) : null;
+      const node = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; permission_mode: string | null; created_by_grant_by: string | null }>(
+        "SELECT node_id, network_id, owner_user_id, permission_mode, created_by_grant_by FROM nodes WHERE node_id = ?1", nodeRef);
+      const role = node?.network_id ? restCallerNetworkRole(restAuth, node.network_id) : null;
       // 看不见这个节点(不在它的网络里)与不存在同一个 404。
       if (!node || !node.network_id || (delegated ? node.network_id !== restAuth.networkId : (!role && !isAdmin))) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
-      // 节点主人、网络 owner / admin、Hub 管理员能改;部门负责人和别的成员不能(RFC-041 §2.3 / §2.4)。
+      // 节点主人、网络 owner / admin、Hub 管理员及 #5975 授权人能改;部门负责人和别的成员不能(RFC-041 §2.3 / §2.4)。
       if (delegated) {
         const reason = permissionManagementDenial(permissionCaller, node.network_id, node.node_id)
           ?? (!isPermissionModeTightening(node.permission_mode || "normal", mode) ? "not_tightening" : null);
         if (reason) return withCors(req, Response.json({ ok: false, error: "node_permission_denied", reason }, { status: 403 }));
-      } else if (!canRestWriteNodeSecurity(restAuth, node.owner_user_id, role, isAdmin)) {
+      } else if (!canRestWriteNodeSecurity(restAuth, node.owner_user_id, role, isAdmin) && !isActiveGrantorHuman(restAuth, node.created_by_grant_by, role, isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only the node's owner or a network owner/admin can change its permission mode" }, { status: 403 }));
       }
       const previous = (node.permission_mode || "normal") as NodePermissionMode;
@@ -4202,7 +4604,7 @@ return Bun.serve({
       const nodeRef = decodeURIComponent(providerSelMatch[1]);
       const node = db.get<{ node_id: string; network_id: string | null }>(
         "SELECT node_id, network_id FROM nodes WHERE node_id = ?1", nodeRef);
-      const role = node?.network_id ? getUserNetworkRole(restAuth.userId, node.network_id) : null;
+      const role = node?.network_id ? restCallerNetworkRole(restAuth, node.network_id) : null;
       if (!node || !node.network_id || (!role && !isAdmin)) {
         // 2026-10-31 —— 外部复核：「当一个选项对应两种修法相反的成因时，它不是选项，是问题的前半句。」
         // 这里 404 同时表示「不存在」与「不在你的可见范围」，两者修法相反（找对节点 vs 申请权限）。
@@ -4270,7 +4672,7 @@ return Bun.serve({
       const nodeRef = decodeURIComponent(providerSelMatch[1]);
       const node = db.get<{ node_id: string; network_id: string | null }>(
         "SELECT node_id, network_id FROM nodes WHERE node_id = ?1", nodeRef);
-      const role = node?.network_id ? getUserNetworkRole(restAuth.userId, node.network_id) : null;
+      const role = node?.network_id ? restCallerNetworkRole(restAuth, node.network_id) : null;
       if (!node || !node.network_id || (!role && !isAdmin)) {
         // 同 GET：404 同时表示「不存在」与「不可见」，两者修法相反，合并是故意的 ⇒ 只说明「有意合并」
         return withCors(req, Response.json({
@@ -4353,11 +4755,11 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "too_many_tools", message: "at most 500 entries" }, { status: 400 }));
       }
       const nodeRef3 = decodeURIComponent(toolAllowMatch[1]);
-      const node3 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; tool_allowlist: string | null }>(
-        "SELECT node_id, network_id, owner_user_id, tool_allowlist FROM nodes WHERE node_id = ?1", nodeRef3);
-      const role3 = node3?.network_id ? getUserNetworkRole(restAuth.userId, node3.network_id) : null;
+      const node3 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; tool_allowlist: string | null; created_by_grant_by: string | null }>(
+        "SELECT node_id, network_id, owner_user_id, tool_allowlist, created_by_grant_by FROM nodes WHERE node_id = ?1", nodeRef3);
+      const role3 = node3?.network_id ? restCallerNetworkRole(restAuth, node3.network_id) : null;
       if (!node3 || !node3.network_id || (!role3 && !isAdmin)) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
-      if (!canRestWriteNodeSecurity(restAuth, node3.owner_user_id, role3, isAdmin)) {
+      if (!canRestWriteNodeSecurity(restAuth, node3.owner_user_id, role3, isAdmin) && !isActiveGrantorHuman(restAuth, node3.created_by_grant_by, role3, isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only the node's owner or a network owner/admin can change its tool allowlist" }, { status: 403 }));
       }
       const nextTools = tools.length ? JSON.stringify(tools) : null;
@@ -4387,11 +4789,11 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "too_many_routes", message: "at most 200 entries" }, { status: 400 }));
       }
       const nodeRef4 = decodeURIComponent(restAllowMatch[1]);
-      const node4 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; rest_allowlist: string | null }>(
-        "SELECT node_id, network_id, owner_user_id, rest_allowlist FROM nodes WHERE node_id = ?1", nodeRef4);
-      const role4 = node4?.network_id ? getUserNetworkRole(restAuth.userId, node4.network_id) : null;
+      const node4 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; rest_allowlist: string | null; created_by_grant_by: string | null }>(
+        "SELECT node_id, network_id, owner_user_id, rest_allowlist, created_by_grant_by FROM nodes WHERE node_id = ?1", nodeRef4);
+      const role4 = node4?.network_id ? restCallerNetworkRole(restAuth, node4.network_id) : null;
       if (!node4 || !node4.network_id || (!role4 && !isAdmin)) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
-      if (!canRestWriteNodeSecurity(restAuth, node4.owner_user_id, role4, isAdmin)) {
+      if (!canRestWriteNodeSecurity(restAuth, node4.owner_user_id, role4, isAdmin) && !isActiveGrantorHuman(restAuth, node4.created_by_grant_by, role4, isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only the node's owner or a network owner/admin can change its REST allowlist" }, { status: 403 }));
       }
       const nextRoutes = routes.length ? JSON.stringify(routes) : null;
@@ -4428,11 +4830,11 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "too_many_peers", message: "at most 200 entries" }, { status: 400 }));
       }
       const nodeRef2 = decodeURIComponent(peerAllowMatch[1]);
-      const node2 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; peer_allowlist: string | null }>(
-        "SELECT node_id, network_id, owner_user_id, peer_allowlist FROM nodes WHERE node_id = ?1", nodeRef2);
-      const role2 = node2?.network_id ? getUserNetworkRole(restAuth.userId, node2.network_id) : null;
+      const node2 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; peer_allowlist: string | null; created_by_grant_by: string | null }>(
+        "SELECT node_id, network_id, owner_user_id, peer_allowlist, created_by_grant_by FROM nodes WHERE node_id = ?1", nodeRef2);
+      const role2 = node2?.network_id ? restCallerNetworkRole(restAuth, node2.network_id) : null;
       if (!node2 || !node2.network_id || (!role2 && !isAdmin)) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
-      if (!canRestWriteNodeSecurity(restAuth, node2.owner_user_id, role2, isAdmin)) {
+      if (!canRestWriteNodeSecurity(restAuth, node2.owner_user_id, role2, isAdmin) && !isActiveGrantorHuman(restAuth, node2.created_by_grant_by, role2, isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only the node's owner or a network owner/admin can change its peer allowlist" }, { status: 403 }));
       }
       const nextValue = peers.length ? JSON.stringify(peers) : null;
@@ -4449,7 +4851,7 @@ return Bun.serve({
       if (restAuth.networkId) return userTokenRequired(req);
       const ref = decodeURIComponent(nodeGrantsMatch[1]);
       const gnode = db.get<{ node_id: string; network_id: string | null }>("SELECT node_id, network_id FROM nodes WHERE node_id = ?1", ref);
-      const grole = gnode?.network_id ? getUserNetworkRole(restAuth.userId, gnode.network_id) : null;
+      const grole = gnode?.network_id ? restCallerNetworkRole(restAuth, gnode.network_id) : null;
       if (!gnode || !gnode.network_id || (!grole && !isAdmin)) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       if (req.method === "GET") {
         return withCors(req, Response.json({ ok: true, node_id: gnode.node_id, grants: listNodeGrants(gnode.network_id, gnode.node_id), capabilities: GRANT_CAPABILITIES }));
@@ -4476,6 +4878,59 @@ return Bun.serve({
         JSON.stringify({ from: before.map(({ capability, scope_kind, scope_id, level }) => ({ capability, scope_kind, scope_id, level })), to: parsed.grants }), getClientIP(req), gnode.network_id);
       return withCors(req, Response.json({ ok: true, node_id: gnode.node_id, grants: listNodeGrants(gnode.network_id, gnode.node_id) }));
     }
+    // #5975 红线 ④：人类只读审计接口 —— 在节点详情/事件日志查看该节点的代理建/启/停/删审计记录。
+    const nodeLifecycleAuditMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/lifecycle-audit$/);
+    if (nodeLifecycleAuditMatch && req.method === "GET") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      const ref = decodeURIComponent(nodeLifecycleAuditMatch[1]);
+      const anode = db.get<{ node_id: string; network_id: string | null; department_id: string | null; owner_user_id: string | null; created_by_grant_by: string | null }>(
+        "SELECT node_id, network_id, department_id, owner_user_id, created_by_grant_by FROM nodes WHERE node_id = ?1", ref,
+      );
+      const arole = anode?.network_id ? restCallerNetworkRole(restAuth, anode.network_id) : null;
+      if (!anode || !anode.network_id || (!arole && !isAdmin)) {
+        return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
+      }
+      const fullAdmin = isAdmin || arole === "owner" || arole === "admin";
+      const isNodeStakeholder = (!!anode.owner_user_id && anode.owner_user_id === restAuth.userId)
+        || (!!anode.created_by_grant_by && anode.created_by_grant_by === restAuth.userId);
+      let inManagedDept = false;
+      if (!fullAdmin && !isNodeStakeholder && anode.department_id) {
+        const managed = new Set(managedDepartmentIds(anode.network_id, restAuth.userId).flatMap(d => [...departmentSubtree(anode.network_id!, d)]));
+        inManagedDept = managed.has(anode.department_id);
+      }
+      if (!fullAdmin && !isNodeStakeholder && !inManagedDept) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only network owners/admins, department heads, or the node owner/grantor can read lifecycle audit logs" }, { status: 403 }));
+      }
+      const limit = Number(url.searchParams.get("limit")) || 50;
+      const audits = listNodeLifecycleAudit({ networkId: anode.network_id, nodeId: anode.node_id, limit });
+      return withCors(req, Response.json({ ok: true, node_id: anode.node_id, network_id: anode.network_id, audits, count: audits.length }));
+    }
+    if (url.pathname === "/api/node-lifecycle-audit" && req.method === "GET") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      const netId = url.searchParams.get("network_id")?.trim() || singleNetworkId(restScope);
+      if (!netId) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_required", message: "pass network_id explicitly" }, { status: 400 }));
+      }
+      const arole = restCallerNetworkRole(restAuth, netId);
+      if (!arole && !isAdmin) {
+        return withCors(req, Response.json({ ok: false, error: "access_denied" }, { status: 403 }));
+      }
+      const fullAdmin = isAdmin || arole === "owner" || arole === "admin";
+      let allowedDepartments: Set<string> | null = null;
+      if (!fullAdmin) {
+        const managed = new Set(managedDepartmentIds(netId, restAuth.userId).flatMap(d => [...departmentSubtree(netId, d)]));
+        if (managed.size === 0) {
+          return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only network owners/admins or department heads can read network lifecycle audit logs" }, { status: 403 }));
+        }
+        allowedDepartments = managed;
+      }
+      const filterNodeId = url.searchParams.get("node_id")?.trim() || null;
+      const limit = Number(url.searchParams.get("limit")) || 50;
+      const audits = listNodeLifecycleAudit({ networkId: netId, nodeId: filterNodeId, limit, allowedDepartments });
+      return withCors(req, Response.json({ ok: true, network_id: netId, audits, count: audits.length }));
+    }
     // 人的范围管理授权（#3665，admin 2026-11-21）：GET / PUT /api/users/:user_id/grants
     //   body { grants: [{capability:'manage_nodes', scope_kind:'network'|'department', scope_id, level:'read'|'edit'}] } —— 整份替换
     // 谁能授：network owner/admin 任意范围；部门负责人只能授自己子树内的 department，不能授 network（接口层强制）。
@@ -4495,7 +4950,7 @@ return Bun.serve({
           capabilities: USER_GRANT_CAPABILITIES, scopes: USER_GRANT_SCOPES, levels: USER_GRANT_LEVELS,
         }));
       }
-      const actorRole = getUserNetworkRole(restAuth.userId, netId);
+      const actorRole = restCallerNetworkRole(restAuth, netId);
       const actorManaged = new Set(managedDepartmentIds(netId, restAuth.userId).flatMap(d => [...departmentSubtree(netId, d)]));
       let body: any;
       try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 })); }
@@ -4562,15 +5017,15 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "too_many_senders", message: "at most 200 entries" }, { status: 400 }));
       }
       const nodeRef5 = decodeURIComponent(inboxAllowMatch[1]);
-      const node5 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; inbox_allowlist: string | null }>(
-        "SELECT node_id, network_id, owner_user_id, inbox_allowlist FROM nodes WHERE node_id = ?1", nodeRef5);
-      const role5 = node5?.network_id ? getUserNetworkRole(restAuth.userId, node5.network_id) : null;
+      const node5 = db.get<{ node_id: string; network_id: string | null; owner_user_id: string | null; inbox_allowlist: string | null; created_by_grant_by: string | null }>(
+        "SELECT node_id, network_id, owner_user_id, inbox_allowlist, created_by_grant_by FROM nodes WHERE node_id = ?1", nodeRef5);
+      const role5 = node5?.network_id ? restCallerNetworkRole(restAuth, node5.network_id) : null;
       if (!node5 || !node5.network_id || (delegated ? node5.network_id !== restAuth.networkId : (!role5 && !isAdmin))) return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
       if (delegated) {
         const reason = permissionManagementDenial(permissionCaller, node5.network_id, node5.node_id)
           ?? (!isInboxTightening(normalizePeerAllowlist(node5.inbox_allowlist), senders.length ? senders : null) ? "not_tightening" : null);
         if (reason) return withCors(req, Response.json({ ok: false, error: "node_permission_denied", reason }, { status: 403 }));
-      } else if (!canRestWriteNodeSecurity(restAuth, node5.owner_user_id, role5, isAdmin)) {
+      } else if (!canRestWriteNodeSecurity(restAuth, node5.owner_user_id, role5, isAdmin) && !isActiveGrantorHuman(restAuth, node5.created_by_grant_by, role5, isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "only the node's owner or a network owner/admin can change its inbox allowlist" }, { status: 403 }));
       }
       const nextSenders = senders.length ? JSON.stringify(senders) : null;
@@ -4583,7 +5038,7 @@ return Bun.serve({
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = decodeURIComponent(permReportMatch[1]);
-      const role = getUserNetworkRole(restAuth.userId, networkId);
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && role !== "owner" && role !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
       }
@@ -4700,7 +5155,7 @@ return Bun.serve({
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = decodeURIComponent(ledgerMatch[1]);
-      const role = getUserNetworkRole(restAuth.userId, networkId);
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && role !== "owner" && role !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
       }
@@ -4807,7 +5262,7 @@ return Bun.serve({
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = singleNetworkId(restScope);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
-      const role = restAuth.userId ? getUserNetworkRole(restAuth.userId, networkId) : null;
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && !role) {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network member only" }, { status: 403 }));
       }
@@ -4815,25 +5270,57 @@ return Bun.serve({
       if (hubCatalog === "skills") {
         // Pending submissions stay invisible to plain members even when they
         // ask: `include_pending` is a reviewer switch, not a client wish.
-        const includePending = url.searchParams.get("include_pending") === "1" && reviewer;
+        const incRaw = url.searchParams.get("include_pending");
+        const includePending = (incRaw === "1" || incRaw === "true") && reviewer;
+        const statusFilter = url.searchParams.get("status");
+        const query = url.searchParams.get("query");
         const rawLimit = Number(url.searchParams.get("limit") ?? 100);
-        const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 200) : 100;
-        let sql = `SELECT skill_id, slug, name, description, version, status, source_type, source_alias,
-                          created_at, updated_at, reviewed_at, review_note
-                     FROM skillhub_skills WHERE network_id = ?1`;
-        if (!includePending) sql += ` AND status = 'published'`;
-        sql += ` ORDER BY updated_at DESC LIMIT ${limit}`;
-        return withCors(req, Response.json({ ok: true, network_id: networkId, reviewer, skills: db.all(sql, networkId) }));
+        return withCors(req, Response.json(listSkillsHttp({
+          networkId,
+          reviewer,
+          includePending,
+          statusFilter,
+          query,
+          limit: rawLimit,
+        })));
       }
       if (hubCatalog === "secrets") {
-        // Keys and timestamps only. The ciphertext columns are not selected at
-        // all, so a future "just add the value for convenience" edit has to
-        // change this query on purpose instead of leaking by accident.
-        const rows = db.all<{ key: string; updated_at: number | string | null }>(
-          "SELECT key, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
+        // Default response (and ALL responses for plain members / viewers) stays strictly
+        // { key, updated_at } (pinned by hub-catalog-read-http).
+        // P1-④: Extended metadata (description, description_updated_at, version, 6-char fingerprint,
+        // delivery_mode, active/synced grant counts) is strictly owner/admin-only (human tokens).
+        // The ciphertext columns are NEVER selected in either mode.
+        const includeGrants = url.searchParams.get("include_grants") === "1"
+          && reviewer
+          && isHumanToken(restAuth.tokenId);
+        if (!includeGrants) {
+          const rows = db.all<{ key: string; updated_at: number | string | null }>(
+            "SELECT key, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
+          return withCors(req, Response.json({
+            ok: true, network_id: networkId,
+            keys: rows.map(r => ({ key: r.key, updated_at: r.updated_at ?? null })),
+          }));
+        }
+        const rows = db.all<{ key: string; version: number | null; fingerprint: string | null; delivery_mode: string | null; description: string | null; description_updated_at: number | string | null; group_name: string | null; updated_at: number | string | null }>(
+          "SELECT key, version, fingerprint, delivery_mode, description, description_updated_at, group_name, updated_at FROM network_secrets WHERE network_id = ?1 ORDER BY key", networkId);
+        const counts = grantCountsByVaultKey(networkId);
         return withCors(req, Response.json({
           ok: true, network_id: networkId,
-          keys: rows.map(r => ({ key: r.key, updated_at: r.updated_at ?? null })),
+          keys: rows.map(r => {
+            const c = counts.get(r.key);
+            return {
+              key: r.key,
+              updated_at: r.updated_at ?? null,
+              version: Number(r.version ?? 1),
+              fingerprint: r.fingerprint ?? null,
+              delivery_mode: r.delivery_mode === "memory_only" ? "memory_only" : "disk_0600",
+              description: typeof r.description === "string" && r.description.trim() ? r.description : null,
+              description_updated_at: r.description_updated_at ?? null,
+              group_name: typeof r.group_name === "string" && r.group_name.trim() ? r.group_name : null,
+              active_grants_count: c?.active ?? 0,
+              synced_grants_count: c?.synced ?? 0,
+            };
+          }),
         }));
       }
       const providers = readHubProviders({ userId: restAuth.userId ?? null, isNode: false, networkId });
@@ -4841,6 +5328,317 @@ return Bun.serve({
         return withCors(req, Response.json(providers, { status: 403 }));
       }
       return withCors(req, Response.json({ ...providers, network_id: networkId }));
+    }
+
+    // ── #5990: SkillHub HTTP full CRUD/review, per-node install/uninstall, and Team Skills sync ──
+    if (url.pathname === "/api/skills" && req.method === "POST") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      let body: any = null;
+      try { body = await req.json(); } catch { body = null; }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+      }
+      const queryNet = url.searchParams.get("network_id")?.trim() || null;
+      const bodyNet = typeof body.network_id === "string" && body.network_id.trim() ? body.network_id.trim() : null;
+      if (queryNet && bodyNet && queryNet !== bodyNet) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_mismatch" }, { status: 400 }));
+      }
+      const networkId = queryNet || bodyNet || singleNetworkId(restScope);
+      if (!networkId) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      }
+      const role = restCallerNetworkRole(restAuth, networkId);
+      if (!isAdmin && !role) {
+        return withCors(req, Response.json({ ok: false, error: "access_denied", message: "not a member of requested network" }, { status: 403 }));
+      }
+      if (!isAdmin && role === "viewer") {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "viewer role cannot submit skills" }, { status: 403 }));
+      }
+      const reviewer = isAdmin || role === "owner" || role === "admin";
+      const result = createSkillHttp({
+        networkId,
+        userId: restAuth.userId!,
+        username: restAuth.username ?? null,
+        reviewer,
+        body,
+      });
+      const { httpStatus, ...payload } = result;
+      return withCors(req, Response.json(payload, { status: httpStatus }));
+    }
+
+    // #5990 红线 ⑤：SkillHub 全链路只读审计查询（仅 owner/admin 人类登录，须在 /api/skills/:skill_id 之前匹配）
+    if (url.pathname === "/api/skills/audit") {
+      if (req.method !== "GET") {
+        return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+      }
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      const networkId = singleNetworkId(restScope);
+      if (!networkId) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      }
+      const role = restCallerNetworkRole(restAuth, networkId);
+      if (!isAdmin && role !== "owner" && role !== "admin") {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin required" }, { status: 403 }));
+      }
+      return withCors(req, Response.json(listSkillHubAudit({
+        networkId,
+        skillId: url.searchParams.get("skill_id"),
+        nodeId: url.searchParams.get("node_id"),
+        action: url.searchParams.get("action"),
+        limit: Number(url.searchParams.get("limit") ?? 50),
+      })));
+    }
+
+    const skillItemMatch = url.pathname.match(/^\/api\/skills\/([^/]+)(\/review)?$/);
+    if (skillItemMatch) {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      let skillId: string;
+      try { skillId = decodeURIComponent(skillItemMatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "skill_not_found" }, { status: 404 })); }
+      const isReviewPath = !!skillItemMatch[2];
+
+      let body: any = null;
+      if (req.method === "POST" || req.method === "PATCH") {
+        try { body = await req.json(); } catch { body = null; }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+      }
+
+      const queryNet = url.searchParams.get("network_id")?.trim() || null;
+      const bodyNet = body && typeof body.network_id === "string" && body.network_id.trim() ? body.network_id.trim() : null;
+      if (queryNet && bodyNet && queryNet !== bodyNet) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_mismatch" }, { status: 400 }));
+      }
+      let networkId = queryNet || bodyNet || singleNetworkId(restScope);
+      if (networkId) {
+        const explicitRole = restCallerNetworkRole(restAuth, networkId);
+        if (!isAdmin && !explicitRole) {
+          return withCors(req, Response.json({ ok: false, error: "access_denied", message: "not a member of requested network" }, { status: 403 }));
+        }
+      } else {
+        const foundNet = findSkillNetwork(skillId);
+        if (!foundNet) {
+          return withCors(req, Response.json({ ok: false, error: "skill_not_found" }, { status: 404 }));
+        }
+        const foundRole = restCallerNetworkRole(restAuth, foundNet);
+        if (!isAdmin && !foundRole) {
+          return withCors(req, Response.json({ ok: false, error: "skill_not_found" }, { status: 404 }));
+        }
+        networkId = foundNet;
+      }
+
+      const role = restCallerNetworkRole(restAuth, networkId);
+      const reviewer = isAdmin || role === "owner" || role === "admin";
+
+      if (!isReviewPath && req.method === "GET") {
+        const res = getSkillDetailHttp({ skillId, networkId, reviewer });
+        if (!res.ok) return withCors(req, Response.json({ ok: false, error: res.error }, { status: res.status }));
+        return withCors(req, Response.json(res));
+      }
+      if (isReviewPath && req.method === "POST") {
+        const res = reviewSkillCore({
+          networkId,
+          skillId,
+          decision: body.decision,
+          note: body.review_note !== undefined ? body.review_note : body.note,
+          userId: restAuth.userId ?? null,
+          username: restAuth.username ?? null,
+          reviewer,
+        });
+        if (!res.ok) {
+          return withCors(req, Response.json(
+            { ok: false, error: res.error, ...(res.status ? { status: res.status } : {}) },
+            { status: res.httpStatus },
+          ));
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: networkId,
+          skill_id: res.skill_id,
+          status: res.status,
+          review_note: res.skill.review_note,
+          reviewed_at: res.skill.reviewed_at,
+          skill: res.skill,
+        }));
+      }
+      if (!isReviewPath && req.method === "PATCH") {
+        const res = patchSkillHttp({
+          networkId,
+          skillId,
+          userId: restAuth.userId!,
+          username: restAuth.username ?? null,
+          reviewer,
+          body,
+        });
+        if (!res.ok) {
+          const { httpStatus, ...errPayload } = res;
+          return withCors(req, Response.json(errPayload, { status: httpStatus }));
+        }
+        return withCors(req, Response.json(res));
+      }
+      return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+    }
+
+    const nodeSkillActionMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/skills\/(install|uninstall)$/);
+    const nodeSkillReqMatch = url.pathname.match(/^\/api\/nodes\/([^/]+)\/skills\/requests\/([^/]+)$/);
+    if (nodeSkillActionMatch || nodeSkillReqMatch) {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      let nodeRef: string;
+      try { nodeRef = decodeURIComponent((nodeSkillActionMatch || nodeSkillReqMatch)![1]); } catch {
+        return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
+      }
+      const isNodeCaller = !!restAuth.networkId;
+      const requestedNet = isNodeCaller
+        ? restAuth.networkId
+        : (url.searchParams.get("network_id")?.trim() || singleNetworkId(restScope));
+      const target = resolveNodeSkillTarget(nodeRef, requestedNet);
+
+      if (isNodeCaller) {
+        // #5990 红线 ②：节点 token 严禁卸载、严禁给别的节点装/卸；仅允许非只读节点给自己发起「申请安装」并轮询该自装请求。
+        if (nodeSkillActionMatch && nodeSkillActionMatch[2] === "uninstall") {
+          return userTokenRequired(req);
+        }
+        const callerNode = nodeIdentity(restAuth.tokenId, restAuth.networkId);
+        const isSelfTarget = !!target && !!callerNode && target.network_id === restAuth.networkId && (
+          (callerNode.nodeId !== null && callerNode.nodeId === target.node_id)
+          || (target.node_id.startsWith("session:") && callerNode.aliases.includes(target.alias))
+        );
+        if (!isSelfTarget) {
+          return userTokenRequired(req);
+        }
+        if (nodeSkillActionMatch) {
+          if (req.method !== "POST") {
+            return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+          }
+          if (callerNode!.mode === "readonly") {
+            return withCors(req, Response.json(
+              { ok: false, error: "node_permission_mode_readonly", message: "readonly nodes cannot install skills" },
+              { status: 403 },
+            ));
+          }
+          let body: any = null;
+          try { body = await req.json(); } catch { body = null; }
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+          }
+          const res = enqueueNodeSkillInstall({
+            target: target!,
+            userId: null,
+            username: target!.alias,
+            tokenId: restAuth.tokenId ?? null,
+            actorType: "node",
+            body,
+          });
+          if (!res.ok) {
+            const { httpStatus, ...errPayload } = res;
+            return withCors(req, Response.json(errPayload, { status: httpStatus }));
+          }
+          return withCors(req, Response.json(res));
+        }
+        if (nodeSkillReqMatch) {
+          if (req.method !== "GET") {
+            return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+          }
+          let requestId: string;
+          try { requestId = decodeURIComponent(nodeSkillReqMatch[2]); } catch {
+            return withCors(req, Response.json({ ok: false, error: "request_not_found" }, { status: 404 }));
+          }
+          const res = getNodeSkillRequestStatus({
+            target: target!,
+            requestId,
+            requireOp: "skill_install",
+            requireCreatedByToken: restAuth.tokenId || "unknown",
+          });
+          if (!res.ok) {
+            return withCors(req, Response.json({ ok: false, error: res.error }, { status: res.httpStatus }));
+          }
+          return withCors(req, Response.json(res));
+        }
+      }
+
+      if (!target) {
+        return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
+      }
+      const role = restCallerNetworkRole(restAuth, target.network_id);
+      if (!isAdmin && !role) {
+        return withCors(req, Response.json({ ok: false, error: "node_not_found" }, { status: 404 }));
+      }
+      // #5990 红线 ②：人类侧按节点装/卸与轮询仅认 network owner/admin（或 Hub admin）。
+      if (!canManageNodeSkills({ isAdmin, networkRole: role })) {
+        return withCors(req, Response.json(
+          { ok: false, error: "permission_denied", message: "only network owners/admins can manage node skills" },
+          { status: 403 },
+        ));
+      }
+
+      if (nodeSkillActionMatch) {
+        if (req.method !== "POST") {
+          return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+        }
+        let body: any = null;
+        try { body = await req.json(); } catch { body = null; }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+        const action = nodeSkillActionMatch[2];
+        const res = action === "install"
+          ? enqueueNodeSkillInstall({
+              target,
+              userId: restAuth.userId!,
+              username: restAuth.username ?? null,
+              tokenId: restAuth.tokenId ?? null,
+              actorType: "user",
+              body,
+            })
+          : enqueueNodeSkillUninstall({
+              target,
+              userId: restAuth.userId!,
+              username: restAuth.username ?? null,
+              tokenId: restAuth.tokenId ?? null,
+              body,
+            });
+        if (!res.ok) {
+          const { httpStatus, ...errPayload } = res;
+          return withCors(req, Response.json(errPayload, { status: httpStatus }));
+        }
+        return withCors(req, Response.json(res));
+      }
+
+      if (nodeSkillReqMatch) {
+        if (req.method !== "GET") {
+          return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+        }
+        let requestId: string;
+        try { requestId = decodeURIComponent(nodeSkillReqMatch[2]); } catch {
+          return withCors(req, Response.json({ ok: false, error: "request_not_found" }, { status: 404 }));
+        }
+        const res = getNodeSkillRequestStatus({ target, requestId });
+        if (!res.ok) {
+          return withCors(req, Response.json({ ok: false, error: res.error }, { status: res.httpStatus }));
+        }
+        return withCors(req, Response.json(res));
+      }
+    }
+
+    if (url.pathname === "/api/network/team-skills") {
+      if (req.method !== "GET") {
+        return withCors(req, Response.json({ ok: false, error: "method_not_allowed" }, { status: 405 }));
+      }
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (!restAuth.networkId) {
+        return withCors(req, Response.json(
+          { ok: false, error: "node_token_required", message: "GET /api/network/team-skills requires a network-bound node token" },
+          { status: 403 },
+        ));
+      }
+      const reqNet = url.searchParams.get("network_id")?.trim();
+      if (reqNet && reqNet !== restAuth.networkId) {
+        return withCors(req, Response.json({ ok: false, error: "access_denied", message: "node token is bound to another network" }, { status: 403 }));
+      }
+      return withCors(req, Response.json(listTeamSkillsForNetwork(restAuth.networkId)));
     }
     // 2026-10-31 —— **写侧也必须有 HTTP 面**，否则「第一行」只能由会用 MCP 的人录入。
     //
@@ -4854,7 +5652,7 @@ return Bun.serve({
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = singleNetworkId(restScope);
       if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
-      const role = restAuth.userId ? getUserNetworkRole(restAuth.userId, networkId) : null;
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && role !== "owner" && role !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
       }
@@ -4872,6 +5670,299 @@ return Bun.serve({
       return withCors(req, Response.json({ ...saved, network_id: networkId }));
     }
 
+    // ── #6098: Global Hub Provider connectivity test, cross-runtime bindings & batch sync ──
+    const hubProviderTestMatch = req.method === "POST"
+      ? url.pathname.match(/^\/api\/providers\/([^/]+)\/test$/)
+      : null;
+    const hubProviderBindingsMatch = req.method === "GET"
+      ? url.pathname.match(/^\/api\/providers\/([^/]+)\/bindings$/)
+      : null;
+    const hubProviderSyncMatch = req.method === "POST"
+      ? url.pathname.match(/^\/api\/providers\/([^/]+)\/sync$/)
+      : null;
+    if (hubProviderTestMatch || hubProviderBindingsMatch || hubProviderSyncMatch) {
+      const noStore = { "Cache-Control": "no-store" };
+      if (!restAuth) {
+        return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401, headers: noStore }));
+      }
+      const rawCred = requestToken(req, { allowQueryToken: false });
+      if (rawCred.startsWith("ntok_") || !isHumanToken(restAuth.tokenId)) {
+        return userTokenRequired(req);
+      }
+      const reqNetParam = url.searchParams.get("network_id")?.trim() || null;
+      if (restAuth.networkId && reqNetParam && reqNetParam !== restAuth.networkId) {
+        return withCors(req, Response.json(
+          { ok: false, error: "access_denied", message: "token is bound to a different network" },
+          { status: 403, headers: noStore },
+        ));
+      }
+      const networkId = restAuth.networkId ?? singleNetworkId(restScope);
+      if (!networkId) {
+        return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400, headers: noStore }));
+      }
+      const role = restCallerNetworkRole(restAuth, networkId);
+      let providerId = "";
+      try {
+        const rawParam = (hubProviderTestMatch ?? hubProviderBindingsMatch ?? hubProviderSyncMatch)![1] ?? "";
+        providerId = decodeURIComponent(rawParam).trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_hub_provider" }, { status: 400, headers: noStore }));
+      }
+      const human = {
+        userId: restAuth.userId ?? null,
+        isNode: false,
+        networkId,
+        tokenId: restAuth.tokenId ?? null,
+        rawCredential: rawCred,
+        isGlobalAdmin: isAdmin,
+      };
+
+      if (hubProviderBindingsMatch) {
+        if (!isAdmin && !role) {
+          return withCors(req, Response.json({ ok: false, error: "provider_access_denied", message: "network member only" }, { status: 403, headers: noStore }));
+        }
+        const bindings = readHubProviderBindings(human, providerId);
+        if (!bindings.ok) {
+          return withCors(req, Response.json(bindings, { status: providerWriteStatus(bindings.error), headers: noStore }));
+        }
+        return withCors(req, Response.json(bindings, { headers: noStore }));
+      }
+
+      if (!isAdmin && role !== "owner" && role !== "admin") {
+        return withCors(req, Response.json({ ok: false, error: "provider_access_denied", message: "network owner/admin only" }, { status: 403, headers: noStore }));
+      }
+
+      if (hubProviderTestMatch) {
+        const probed = await testHubProvider(human, providerId);
+        if ("error" in probed) {
+          return withCors(req, Response.json(probed, { status: providerWriteStatus(probed.error), headers: noStore }));
+        }
+        return withCors(req, Response.json(probed, { headers: noStore }));
+      }
+
+      let syncBody: unknown = {};
+      try {
+        const rawText = await req.text();
+        if (rawText.trim()) {
+          const parsed = JSON.parse(rawText);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+          }
+          syncBody = parsed;
+        }
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+      }
+      const synced = await syncHubProvider(human, providerId, syncBody, { signal: req.signal });
+      if ("error" in synced) {
+        return withCors(req, Response.json(synced, { status: providerWriteStatus(synced.error), headers: noStore }));
+      }
+      return withCors(req, Response.json(synced, { headers: noStore }));
+    }
+
+    // ── #5653: Network-managed Voice ASR config & authenticated member key distribution ──
+    //
+    // Network owner/admin configures Doubao ASR credentials once on the Hub
+    // (encrypted at rest via vault.ts in `network_voice_configs`, isolated from
+    // node-facing `network_secrets`). Authenticated human members read non-secret
+    // status via GET /api/voice/config and fetch credentials via GET /api/voice/credentials
+    // (Cache-Control: no-store) so clients connect directly to Doubao (streaming + flash)
+    // without forwarding audio through the Hub.
+    if (url.pathname === "/api/voice/config" && (req.method === "GET" || req.method === "PUT" || req.method === "DELETE")) {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      let body: Record<string, unknown> | null = null;
+      if (req.method === "PUT") {
+        try {
+          const parsed = await req.json();
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+      }
+      const bodyNetId = typeof body?.network_id === "string" && body.network_id.trim() ? body.network_id.trim() : null;
+      const voiceScope = bodyNetId ? resolveRestNetworkScope(bodyNetId, restAuth, isAdmin) : restScope;
+      if (voiceScope.denied) {
+        return withCors(req, Response.json({ ok: false, error: voiceScope.denied }, { status: 403 }));
+      }
+      const networkId = resolveRestWriteNetworkId(voiceScope, restAuth, isAdmin);
+      if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      const role = restCallerNetworkRole(restAuth, networkId);
+      const canManage = isAdmin || role === "owner" || role === "admin";
+      const canUse = canManage || role === "member";
+      if (req.method === "GET") {
+        if (!isAdmin && !role) {
+          return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network member only" }, { status: 403 }));
+        }
+        const res = Response.json(readNetworkVoiceConfig(networkId, canManage, canUse));
+        res.headers.set("Cache-Control", "no-store");
+        return withCors(req, res);
+      }
+      if (!canManage) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
+      }
+      const actorUserId = restAuth.userId ?? null;
+      const actorUsername = restAuth.username ?? null;
+      if (req.method === "DELETE") {
+        const res = Response.json(deleteNetworkVoiceConfig(networkId, actorUserId, actorUsername));
+        res.headers.set("Cache-Control", "no-store");
+        return withCors(req, res);
+      }
+      const saved = saveNetworkVoiceConfig(networkId, actorUserId, actorUsername, body!);
+      if (!saved.ok) {
+        return withCors(req, Response.json(saved, { status: voiceWriteStatus(saved.error) }));
+      }
+      const res = Response.json(saved);
+      res.headers.set("Cache-Control", "no-store");
+      return withCors(req, res);
+    }
+
+    if (url.pathname === "/api/voice/credentials" && req.method === "GET") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      const networkId = resolveRestWriteNetworkId(restScope, restAuth, isAdmin);
+      if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      const role = restCallerNetworkRole(restAuth, networkId);
+      if (!isAdmin && !role) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network member only" }, { status: 403 }));
+      }
+      const canUse = isAdmin || role === "owner" || role === "admin" || role === "member";
+      if (!canUse) {
+        return withCors(req, Response.json({
+          ok: false,
+          error: "voice_viewer_forbidden",
+          message: "只读成员（viewer）无对话权限，不发放网络共享语音 Key",
+        }, { status: 403 }));
+      }
+      const issued = readNetworkVoiceCredentials(networkId, {
+        userId: restAuth.userId ?? null,
+        username: restAuth.username ?? null,
+      });
+      const { status, ...payload } = issued;
+      const res = Response.json(payload, { status });
+      res.headers.set("Cache-Control", "no-store");
+      res.headers.set("Pragma", "no-cache");
+      return withCors(req, res);
+    }
+
+    // ── External storage relay config (ModelScope / Aliyun OSS / AWS S3) ──
+    //
+    // Network owner/admin configures external object/LFS storage credentials once
+    // on the Hub (encrypted at rest via vault.ts in `network_storage_configs`).
+    // Clients upload & download file/image/video bytes directly to the configured
+    // storage backend (0 file bytes routed through Hub bandwidth).
+    if (url.pathname === "/api/storage/config" && (req.method === "GET" || req.method === "PUT" || req.method === "DELETE")) {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (req.method === "GET" && restAuth.networkId) {
+        // Node tokens may read non-secret metadata (enabled, provider, max_file_bytes) for their bound network.
+        const res = Response.json(readNetworkStorageConfig(restAuth.networkId, false));
+        res.headers.set("Cache-Control", "no-store");
+        return withCors(req, res);
+      }
+      if (restAuth.networkId) return userTokenRequired(req);
+      let body: Record<string, unknown> | null = null;
+      if (req.method === "PUT") {
+        try {
+          const parsed = await req.json();
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+      }
+      const bodyNetId = typeof body?.network_id === "string" && body.network_id.trim() ? body.network_id.trim() : null;
+      const storageScope = bodyNetId ? resolveRestNetworkScope(bodyNetId, restAuth, isAdmin) : restScope;
+      if (storageScope.denied) {
+        return withCors(req, Response.json({ ok: false, error: storageScope.denied }, { status: 403 }));
+      }
+      const networkId = resolveRestWriteNetworkId(storageScope, restAuth, isAdmin);
+      if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      const role = restCallerNetworkRole(restAuth, networkId);
+      const canManage = isAdmin || role === "owner" || role === "admin";
+      if (req.method === "GET") {
+        if (!isAdmin && !role) {
+          return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network member only" }, { status: 403 }));
+        }
+        const res = Response.json(readNetworkStorageConfig(networkId, canManage));
+        res.headers.set("Cache-Control", "no-store");
+        return withCors(req, res);
+      }
+      if (!canManage) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
+      }
+      const actorUserId = restAuth.userId ?? null;
+      const actorUsername = restAuth.username ?? null;
+      if (req.method === "DELETE") {
+        const res = Response.json(deleteNetworkStorageConfig(networkId, actorUserId, actorUsername));
+        res.headers.set("Cache-Control", "no-store");
+        return withCors(req, res);
+      }
+      const urlCheck = await validateStorageConfigUrlsAsync(networkId, body!);
+      if (!urlCheck.ok) {
+        return withCors(req, Response.json(urlCheck, { status: storageWriteStatus(urlCheck.error) }));
+      }
+      const privacyCheck = await verifyStorageConfigPrivateAsync(networkId, body!);
+      if (!privacyCheck.ok) {
+        return withCors(req, Response.json({
+          ok: false,
+          error: privacyCheck.error,
+          message: privacyCheck.message,
+          ...(privacyCheck.visibility ? { visibility: privacyCheck.visibility } : {}),
+        }, { status: privacyCheck.status }));
+      }
+      const saved = saveNetworkStorageConfig(networkId, actorUserId, actorUsername, body!);
+      if (!saved.ok) {
+        return withCors(req, Response.json(saved, { status: storageWriteStatus(saved.error) }));
+      }
+      const res = Response.json(saved);
+      res.headers.set("Cache-Control", "no-store");
+      return withCors(req, res);
+    }
+
+    if (url.pathname === "/api/storage/test" && req.method === "POST") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      let body: Record<string, unknown> | null = null;
+      try {
+        const text = await req.text();
+        if (text.trim()) {
+          const parsed = JSON.parse(text);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+          }
+          body = parsed as Record<string, unknown>;
+        }
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+      }
+      const bodyNetId = typeof body?.network_id === "string" && body.network_id.trim() ? body.network_id.trim() : null;
+      const storageScope = bodyNetId ? resolveRestNetworkScope(bodyNetId, restAuth, isAdmin) : restScope;
+      if (storageScope.denied) {
+        return withCors(req, Response.json({ ok: false, error: storageScope.denied }, { status: 403 }));
+      }
+      const networkId = resolveRestWriteNetworkId(storageScope, restAuth, isAdmin);
+      if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      const role = restCallerNetworkRole(restAuth, networkId);
+      const canManage = isAdmin || role === "owner" || role === "admin";
+      if (!canManage) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
+      }
+      const draft: Record<string, unknown> | null = body ? (() => {
+        const copy = { ...body };
+        delete copy.network_id;
+        return Object.keys(copy).length > 0 ? copy : null;
+      })() : null;
+      const result = await testNetworkStorageConfig(networkId, draft);
+      const res = Response.json(result, { status: result.ok ? 200 : 400 });
+      res.headers.set("Cache-Control", "no-store");
+      return withCors(req, res);
+    }
+
     // ── #1510: the log-only view of the secret transport gate ──
     //
     // Answers "how many secret writes WOULD a plain-HTTP refusal have blocked,
@@ -4882,7 +5973,7 @@ return Bun.serve({
       if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
       if (restAuth.networkId) return userTokenRequired(req);
       const networkId = decodeURIComponent(envTransportLog[1]);
-      const role = restAuth.userId ? getUserNetworkRole(restAuth.userId, networkId) : null;
+      const role = restCallerNetworkRole(restAuth, networkId);
       if (!isAdmin && role !== "owner" && role !== "admin") {
         return withCors(req, Response.json({ ok: false, error: "permission_denied", message: "network owner/admin only" }, { status: 403 }));
       }
@@ -4894,6 +5985,227 @@ return Bun.serve({
         ok: true, network_id: networkId, since: new Date(sinceMs).toISOString(),
         total: rows.reduce((n, r) => n + r.hits, 0), rows,
       }));
+    }
+
+    // ── ANet Hub Phase 2/3: declarative persistent secret grants, delivery_mode policy, metadata description, vault delete & value-free audit logs ──
+    const secretGrantBatch = url.pathname === "/api/secrets/grants/batch";
+    const secretGrantDelete = !secretGrantBatch ? url.pathname.match(/^\/api\/secrets\/grants\/([^/]+)$/) : null;
+    const secretPolicyPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/policy$/);
+    const secretMetaPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/meta$/);
+    const secretGroupPatch = url.pathname.match(/^\/api\/secrets\/([^/]+)\/group$/);
+    const secretVaultDelete = (
+      req.method === "DELETE"
+      && !secretGrantBatch
+      && !secretGrantDelete
+      && url.pathname !== "/api/secrets/grants"
+      && url.pathname !== "/api/secrets/audit"
+    ) ? url.pathname.match(/^\/api\/secrets\/([^/]+)$/) : null;
+    if (url.pathname === "/api/secrets/grants" || secretGrantBatch || secretGrantDelete || secretPolicyPatch || secretMetaPatch || secretGroupPatch || secretVaultDelete || url.pathname === "/api/secrets/audit") {
+      if (!restAuth) return withCors(req, Response.json({ ok: false, error: "auth required" }, { status: 401 }));
+      if (restAuth.networkId) return userTokenRequired(req);
+      const networkId = singleNetworkId(restScope);
+      if (!networkId) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
+      const human = { userId: restAuth.userId ?? null, isNode: false, networkId };
+
+      if (secretGroupPatch && req.method === "PATCH") {
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+        if (
+          !body
+          || typeof body !== "object"
+          || Array.isArray(body)
+          || !Object.prototype.hasOwnProperty.call(body, "group_name")
+          || Object.keys(body).some(k => k !== "group_name")
+        ) {
+          return withCors(req, Response.json({
+            ok: false,
+            error: "invalid_group_name",
+            message: "分组名格式不对，请只传入 group_name 字段",
+          }, { status: 400 }));
+        }
+        let vaultKey: string;
+        try { vaultKey = decodeURIComponent(secretGroupPatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }
+        let res: ReturnType<typeof updateSecretGroup>;
+        try {
+          res = updateSecretGroup(human, vaultKey, { group_name: body.group_name });
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "secret_group_update_failed" }, { status: 500 }));
+        }
+        if (!res.ok) {
+          const status = res.error === "secret_owner_only" || res.error === "secret_admin_required" ? 403
+            : res.error === "vault_key_missing" ? 404
+            : res.error === "vault_master_key_missing" || res.error === "vault_master_key_invalid" || res.error === "vault_decrypt_failed" || res.error === "secret_leak_check_unavailable" ? 503
+            : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        return withCors(req, Response.json(res));
+      }
+
+      if (secretMetaPatch && req.method === "PATCH") {
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+        let vaultKey: string;
+        try { vaultKey = decodeURIComponent(secretMetaPatch[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }
+        let res: ReturnType<typeof updateSecretMeta>;
+        try {
+          res = updateSecretMeta(human, vaultKey, { description: body?.description });
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "secret_meta_update_failed" }, { status: 500 }));
+        }
+        if (!res.ok) {
+          const status = res.error === "secret_owner_only" || res.error === "secret_admin_required" ? 403
+            : res.error === "vault_key_missing" ? 404
+            : res.error === "vault_master_key_missing" || res.error === "vault_master_key_invalid" || res.error === "vault_decrypt_failed" || res.error === "secret_leak_check_unavailable" ? 503
+            : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        return withCors(req, Response.json(res));
+      }
+
+      if (secretVaultDelete && req.method === "DELETE") {
+        let vaultKey: string;
+        try { vaultKey = decodeURIComponent(secretVaultDelete[1]); } catch { return withCors(req, Response.json({ ok: false, error: "invalid_secret_key" }, { status: 400 })); }
+        let res: ReturnType<typeof deleteNetworkSecretWithGrants>;
+        try {
+          res = deleteNetworkSecretWithGrants(human, vaultKey);
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "secret_delete_failed" }, { status: 500 }));
+        }
+        if (!res.ok) {
+          const status = res.error === "secret_owner_only" || res.error === "secret_admin_required" ? 403
+            : res.error === "vault_key_missing" ? 404
+            : res.error === "vault_key_in_use_by_provider" ? 409
+            : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        for (const alias of res.notify_aliases) {
+          pushEvent(alias, { type: "secret_grants_sync", vault_key: vaultKey, action: "vault_delete" }, networkId);
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: res.network_id,
+          key: res.key,
+          revoked_grants: res.revoked_grants,
+          notified_count: res.notify_aliases.length,
+        }));
+      }
+
+      if (secretPolicyPatch && req.method === "PATCH") {
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+        const vaultKey = decodeURIComponent(secretPolicyPatch[1]);
+        const res = updateSecretDeliveryMode(human, vaultKey, body?.delivery_mode);
+        if (!res.ok) {
+          const status = res.error === "secret_owner_only" || res.error === "secret_admin_required" ? 403 : res.error === "vault_key_missing" ? 404 : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        for (const alias of res.notify_aliases) {
+          pushEvent(alias, { type: "secret_grants_sync", vault_key: vaultKey, version: res.version, delivery_mode: res.delivery_mode }, networkId);
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: res.network_id,
+          key: res.key,
+          version: res.version,
+          delivery_mode: res.delivery_mode,
+          notified_count: res.notify_aliases.length,
+        }));
+      }
+
+      if (secretGrantBatch && req.method === "POST") {
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+        let res: Awaited<ReturnType<typeof createSecretGrantsBatch>>;
+        try {
+          res = await createSecretGrantsBatch(human, body, {
+            onFlushNotify: (aliases) => {
+              for (const alias of aliases) {
+                pushEvent(alias, { type: "secret_grants_sync", action: "batch_grant" }, networkId);
+              }
+            },
+          });
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "secret_batch_failed", network_id: networkId }, { status: 500 }));
+        }
+        if (!res.ok) {
+          if (res.error === "secret_batch_failed" && "results" in res) {
+            return withCors(req, Response.json({
+              ok: false,
+              error: "secret_batch_failed",
+              network_id: res.network_id,
+              summary: res.summary,
+              results: res.results,
+              notified_count: res.notify_aliases.length,
+            }, { status: 500 }));
+          }
+          const status = res.error === "secret_admin_required" || res.error === "user_token_required" ? 403
+            : res.error === "batch_in_progress" ? 409
+            : res.error === "secret_grants_schema_degraded" ? 503
+            : res.error === "secret_batch_failed" ? 500
+            : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: res.network_id,
+          summary: res.summary,
+          results: res.results,
+          notified_count: res.notify_aliases.length,
+        }));
+      }
+      if (url.pathname === "/api/secrets/grants" && req.method === "GET") {
+        const res = listSecretGrants(human, {
+          vault_key: url.searchParams.get("key") || undefined,
+          target_id: url.searchParams.get("target_id") || undefined,
+          include_inactive: url.searchParams.get("include_inactive") === "1",
+        });
+        return withCors(req, Response.json(res, { status: res.ok ? 200 : res.error === "secret_admin_required" ? 403 : 400 }));
+      }
+      if (url.pathname === "/api/secrets/grants" && req.method === "POST") {
+        let body: any;
+        try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
+        const res = createSecretGrants(human, body);
+        if (!res.ok) {
+          const status = res.error === "secret_admin_required" || res.error === "secret_owner_only" ? 403
+            : res.error === "vault_key_missing" || res.error === "target_node_not_found" ? 404
+            : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        for (const alias of res.notify_aliases) {
+          pushEvent(alias, { type: "secret_grants_sync", vault_key: body?.vault_key }, networkId);
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          network_id: res.network_id,
+          grants: res.grants,
+          notified_count: res.notify_aliases.length,
+          legacy_targets: res.legacy_targets,
+        }));
+      }
+      if (secretGrantDelete && req.method === "DELETE") {
+        const grantId = decodeURIComponent(secretGrantDelete[1]);
+        const res = revokeSecretGrant(human, grantId);
+        if (!res.ok) {
+          const status = res.error === "secret_admin_required" ? 403 : res.error === "grant_not_found" ? 404 : 400;
+          return withCors(req, Response.json(res, { status }));
+        }
+        for (const alias of res.notify_aliases) {
+          pushEvent(alias, { type: "secret_grants_sync", grant_id: grantId, action: "revoke" }, networkId);
+        }
+        return withCors(req, Response.json({
+          ok: true,
+          grant: res.grant,
+          notified_count: res.notify_aliases.length,
+        }));
+      }
+      if (url.pathname === "/api/secrets/audit" && req.method === "GET") {
+        const rawLimit = Number(url.searchParams.get("limit") ?? 50);
+        const res = listSecretAuditLogs(human, {
+          vault_key: url.searchParams.get("key") || undefined,
+          limit: Number.isFinite(rawLimit) ? rawLimit : 50,
+        });
+        return withCors(req, Response.json(res, { status: res.ok ? 200 : res.error === "secret_admin_required" ? 403 : 400 }));
+      }
     }
 
     // ── #1491 E1: the node-secret write lane over REST ──
@@ -4922,25 +6234,37 @@ return Bun.serve({
       let body: any;
       try { body = await req.json(); } catch { return withCors(req, Response.json({ ok: false, error: "invalid JSON" }, { status: 400 })); }
       const action = body?.action;
-      if (action !== "list" && action !== "put" && action !== "delete") {
-        return withCors(req, Response.json({ ok: false, error: "invalid_action", message: "action must be list | put | delete" }, { status: 400 }));
+      if (action !== "list" && action !== "put" && action !== "delete" && action !== "reload") {
+        return withCors(req, Response.json({ ok: false, error: "invalid_action", message: "action must be list | put | delete | reload" }, { status: 400 }));
       }
       // A `put` without a revision is a client bug, not a server decision: the
       // node rejects it anyway, and silently inventing 0 would overwrite a file
       // the operator edited in the meantime.
-      if (action !== "list" && !Number.isSafeInteger(body?.revision)) {
+      if (action !== "list" && action !== "reload" && !Number.isSafeInteger(body?.revision)) {
         return withCors(req, Response.json({ ok: false, error: "revision_required", message: "put/delete need the revision from the last list" }, { status: 400 }));
       }
       const result = requestNodeSecrets(
         { userId: restAuth!.userId ?? null, isNode: false, networkId },
-        nodeId, action, body?.key, body?.value, body?.revision,
+        nodeId,
+        action,
+        body?.key,
+        body?.value,
+        body?.revision,
+        body?.from_vault === true,
+        typeof body?.vault_key === "string" ? body.vault_key : undefined,
       );
+      if (result.ok) {
+        const target = db.get<{ alias: string }>("SELECT alias FROM nodes WHERE node_id = ?1 AND network_id = ?2", nodeId, networkId);
+        if (target?.alias) pushEvent(target.alias, { type: "node_secrets", request_id: result.request_id }, networkId);
+      }
       // #4827 —— 用户提交后清掉对应的「举手」；delete 同理。
       if (result.ok && (action === "put" || action === "delete") && typeof body?.key === "string") {
         clearSecretRequest(nodeId, body.key);
       }
       if (!result.ok) {
         const status = result.error === "secret_admin_required" ? 403
+          : result.error === "vault_key_missing" ? 404
+          : result.error === "vault_master_key_missing" || result.error === "vault_master_key_invalid" || result.error === "vault_decrypt_failed" ? 503
           : result.error === "node_secrets_upgrade_required" ? 409
           : result.error === "secret_store_busy" || result.error === "secret_queue_busy" ? 409
           : 400;
@@ -5001,7 +6325,7 @@ return Bun.serve({
       if (req.method === "GET") {
         const dmNet = url.searchParams.get("network_id") || singleNetworkId(restScope);
         if (!dmNet) return withCors(req, Response.json({ ok: false, error: "network_id_required" }, { status: 400 }));
-        if (!getUserNetworkRole(restAuth.userId, dmNet)) {
+        if (!restCallerNetworkRole(restAuth, dmNet)) {
           return withCors(req, Response.json({ ok: false, error: "not a member of this network" }, { status: 403 }));
         }
         if (url.pathname === "/api/dm/threads") {
@@ -5155,20 +6479,39 @@ return Bun.serve({
       // app never saw it and fell back to the runtime version — null for claude-code
       // nodes — so a capable node (e.g. claude-code-cli on agent-network ≥ .219) was
       // shown "upgrade required". Only emitted when true: other rows keep their bytes.
-      const nodeSecretsCapable = (() => {
+      const { nodeSecretsCapable, secretsHotCapable, secretGrantsCapable, agyLoginCapable, agyLoginState, agyQuotaByNode, opencodeUsageByNode } = (() => {
         const ids = isLight ? [] : [...new Set(rows.map((r: any) => r.node_id).filter((v: unknown): v is string => typeof v === "string" && v.length > 0))];
-        const out = new Set<string>();
+        const nodeCap = new Set<string>();
+        const hotCap = new Set<string>();
+        const grantsCap = new Set<string>();
+        const agyLoginCap = new Set<string>();
+        const agyState = new Map<string, "logged_in" | "needs_login" | "unknown">();
+        const quotas = new Map<string, AgyQuotaSnapshot>();
+        const opencodeUsages = new Map<string, OpencodeUsageSnapshot>();
         for (let i = 0; i < ids.length; i += 500) {
           const chunk = ids.slice(i, i + 500);
           try {
             const found = db.all<{ node_id: string; config_snapshot: string | null }>(
               `SELECT node_id, config_snapshot FROM nodes WHERE node_id IN (${chunk.map((_, j) => `?${j + 1}`).join(",")})`, ...chunk);
             for (const r of found) {
-              try { if (JSON.parse(r.config_snapshot || "{}")?.node_secrets_capable === true) out.add(r.node_id); } catch { /* malformed snapshot: not capable */ }
+              try {
+                const snap = JSON.parse(r.config_snapshot || "{}");
+                if (snap?.node_secrets_capable === true) nodeCap.add(r.node_id);
+                if (snap?.secrets_hot_capable === true) hotCap.add(r.node_id);
+                if (vaultGrantUnsupportedReason(snap) === null) grantsCap.add(r.node_id);
+                if (snap?.agy_login_capable === true) agyLoginCap.add(r.node_id);
+                if (snap?.agy_login_state === "logged_in" || snap?.agy_login_state === "needs_login" || snap?.agy_login_state === "unknown") {
+                  agyState.set(r.node_id, snap.agy_login_state);
+                }
+                const quota = sanitizeAgyQuota(snap?.agy_quota);
+                if (quota) quotas.set(r.node_id, quota);
+                const ocUsage = sanitizeOpencodeUsage(snap?.opencode_usage);
+                if (ocUsage) opencodeUsages.set(r.node_id, ocUsage);
+              } catch { /* malformed snapshot: not capable */ }
             }
           } catch { /* projection is best-effort; never fail /api/status */ }
         }
-        return out;
+        return { nodeSecretsCapable: nodeCap, secretsHotCapable: hotCap, secretGrantsCapable: grantsCap, agyLoginCapable: agyLoginCap, agyLoginState: agyState, agyQuotaByNode: quotas, opencodeUsageByNode: opencodeUsages };
       })();
       // `model` comes straight from the explicit sessions projection; `runtime` is
       // derived from the raw `agent` field. Both default to null for old nodes
@@ -5227,6 +6570,10 @@ return Bun.serve({
           files_capable: s.files_capable === 1,
           logs_capable: s.logs_capable === 1,
           ...(s.node_id && nodeSecretsCapable.has(s.node_id) ? { node_secrets_capable: true } : {}),
+          ...(s.node_id && secretsHotCapable.has(s.node_id) ? { secrets_hot_capable: true } : {}),
+          ...(s.node_id && secretGrantsCapable.has(s.node_id) ? { secret_grants_capable: true } : {}),
+          ...(s.node_id && agyLoginCapable.has(s.node_id) ? { agy_login_capable: true } : {}),
+          ...(s.node_id && agyLoginState.has(s.node_id) ? { agy_login_state: agyLoginState.get(s.node_id) } : {}),
           model: s.model ?? null,
           runtime: normalizeRuntime(s.agent),
           host: {
@@ -5257,6 +6604,10 @@ return Bun.serve({
             return { health: h?.health ?? null, health_observed_ms_ago: h?.observed_ms_ago ?? null };
           })(),
           ...degradedField(s.network_id, s.alias),
+          // #6022 — Antigravity weekly & 5h quota snapshot (sanitized; omitted when absent so non-agy / legacy rows stay byte-stable).
+          ...(s.node_id && agyQuotaByNode.has(s.node_id) ? { agy_quota: agyQuotaByNode.get(s.node_id)! } : {}),
+          // #6046 — OpenCode V2 session usage & context snapshot (sanitized; omitted when absent so legacy rows keep GOLDEN_RESPONSE_KEYS.statusSession).
+          ...(s.node_id && opencodeUsageByNode.has(s.node_id) ? { opencode_usage: opencodeUsageByNode.get(s.node_id)! } : {}),
           queue_depth: depth?.get(queueDepthKey(s.network_id, s.alias)) ?? 0,
         };
       });
@@ -5483,6 +6834,332 @@ return Bun.serve({
     // Bearer auth and forces Content-Disposition: attachment +
     // X-Content-Type-Options: nosniff so uploaded files can never be
     // executed or served as HTML.
+    // ── Direct external upload relay: presign + complete (0 file bytes through Hub) ──
+// Never hand a storage credential to clients. ModelScope has no per-object signed URLs, so a direct
+    // upload/download would ship the network's raw ModelScope token (Bearer / m_session_id) to every
+    // uploader/downloader — one attachment leaks the whole repo (and usually the whole ModelScope account).
+    // Any client-facing header carrying a configured secret forces the Hub path instead.
+    function headersCarrySecret(headers: unknown, secrets: object | undefined): boolean {
+      if (!headers || typeof headers !== "object") return false;
+      const values = Object.values((secrets ?? {}) as Record<string, unknown>).filter((v): v is string => typeof v === "string" && v.length >= 8);
+      for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+        if (typeof v !== "string") continue;
+        const key = k.toLowerCase();
+        if (values.some(sec => v.includes(sec))) return true;
+        if ((key === "authorization" || key === "cookie") && values.length === 0) return true;
+      }
+      return false;
+    }
+    if (url.pathname === "/api/uploads/presign" && req.method === "POST") {
+      const authErr = requireAuth(req, { allowQueryToken: false });
+      if (authErr) return withCors(req, authErr);
+
+      const authCtx = resolveRequestAuth(req, { allowQueryToken: false });
+      const rateKey = authCtx?.tokenId ?? `ip:${getClientIP(req, server)}`;
+      const rate = sharedUploadRateLimiter.check(rateKey);
+      if (!rate.allowed) {
+        const headers = uploadRateLimitHeaders(rate);
+        return withCors(req, new Response(
+          JSON.stringify({ ok: false, error: "rate_limited", message: "Upload rate limit exceeded (60/hour). Try again later.", retry_after_ms: rate.retryAfterMs }),
+          { status: 429, headers: { ...headers, "Content-Type": "application/json; charset=utf-8" } },
+        ));
+      }
+
+      let body: Record<string, unknown>;
+      try {
+        const parsed = await req.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+      }
+
+      const principal = resolvePrincipal(req, { allowQueryToken: false });
+      const requestedNetId = (typeof body.network_id === "string" && body.network_id.trim() ? body.network_id.trim() : null)
+        ?? url.searchParams.get("network_id");
+      const rawPurpose = body.purpose !== undefined && body.purpose !== null && body.purpose !== ""
+        ? String(body.purpose)
+        : url.searchParams.get("purpose");
+      if (rawPurpose !== null && rawPurpose !== DM_FILE_SCOPE) {
+        return withCors(req, Response.json({ ok: false, error: "bad_purpose", message: `purpose must be "${DM_FILE_SCOPE}" or absent` }, { status: 400 }));
+      }
+
+      let uploadNetId: string | null = null;
+      switch (principal.kind) {
+        case "anonymous":
+          return withCors(req, Response.json({ ok: false, error: "auth_required" }, { status: 401 }));
+        case "dev-open-anon":
+          uploadNetId = null;
+          break;
+        case "legacy-master":
+          if (!requestedNetId) {
+            return withCors(req, Response.json({ ok: false, error: "network_id_required", message: "legacy master uploads must specify a network_id" }, { status: 400 }));
+          }
+          uploadNetId = requestedNetId;
+          break;
+        case "ntok":
+          if (requestedNetId && requestedNetId !== principal.boundNetworkId) {
+            return withCors(req, Response.json({ ok: false, error: "network_id_conflict", message: "network_id conflicts with the token-bound network" }, { status: 400 }));
+          }
+          uploadNetId = principal.boundNetworkId;
+          break;
+        case "admin-utok": {
+          if (requestedNetId) {
+            uploadNetId = requestedNetId;
+            break;
+          }
+          const adminNetworks = getUserNetworkIds(principal.userId);
+          if (adminNetworks.length === 1) {
+            uploadNetId = adminNetworks[0];
+          } else {
+            return withCors(req, Response.json({ ok: false, error: "network_id_required", message: "admin has 0 or ≥2 network memberships; network_id required" }, { status: 400 }));
+          }
+          break;
+        }
+        case "utok": {
+          const scope = resolveRestNetworkScope(requestedNetId, authCtx, false);
+          if (scope.denied) {
+            return withCors(req, Response.json({ ok: false, error: scope.denied }, { status: 403 }));
+          }
+          uploadNetId = requestedNetId ?? singleNetworkId(scope);
+          if (!uploadNetId) {
+            return withCors(req, Response.json({ ok: false, error: "network_id_required", message: "network_id required for a multi-network user token" }, { status: 400 }));
+          }
+          break;
+        }
+      }
+
+      if (uploadNetId !== null) {
+        const networkRow = db.get<any>("SELECT network_id FROM networks WHERE network_id = ?1", uploadNetId);
+        if (!networkRow) {
+          if (principal.kind === "admin-utok" || principal.kind === "legacy-master") {
+            return withCors(req, Response.json({ ok: false, error: "unknown_network", message: "network_id does not exist" }, { status: 400 }));
+          }
+          return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
+        }
+      }
+      if (!canRestWriteNetworkAsHuman(authCtx, uploadNetId, principal.kind === "admin-utok")) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
+      }
+
+      // If no external storage is enabled for this network, instruct the client to use local /api/upload.
+      if (!uploadNetId) {
+        return withCors(req, Response.json({ ok: true, mode: "hub", max_file_bytes: MAX_UPLOAD_BYTES, upload_url: "/api/upload" }));
+      }
+      const loaded = readActiveNetworkStorageConfig(uploadNetId, { requireEnabled: true });
+      if (!loaded.ok) {
+        const reqSize = Number(body.size);
+        if (Number.isFinite(reqSize) && Number.isInteger(reqSize) && reqSize > 0 && reqSize <= MAX_UPLOAD_BYTES) {
+          return withCors(req, Response.json({
+            ok: true,
+            mode: "hub",
+            max_file_bytes: MAX_UPLOAD_BYTES,
+            upload_url: "/api/upload",
+            fallback_reason: loaded.error,
+          }));
+        }
+        return withCors(req, Response.json({ ok: false, error: loaded.error, message: loaded.message }, { status: loaded.status }));
+      }
+      if (!loaded.config) {
+        return withCors(req, Response.json({ ok: true, mode: "hub", max_file_bytes: MAX_UPLOAD_BYTES, upload_url: "/api/upload" }));
+      }
+      const cfg = loaded.config;
+
+      const size = Number(body.size);
+      if (!Number.isFinite(size) || !Number.isInteger(size) || size <= 0) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_size", message: "size must be a positive integer" }, { status: 400 }));
+      }
+      if (size > cfg.max_file_bytes) {
+        return withCors(req, Response.json(
+          { ok: false, error: "payload_too_large", message: `Upload exceeds the ${cfg.max_file_bytes} byte limit`, limit_bytes: cfg.max_file_bytes, observed_bytes: size },
+          { status: 413 },
+        ));
+      }
+
+      const rawSha = typeof body.sha256 === "string" ? body.sha256.trim().toLowerCase() : "";
+      if (cfg.provider === "modelscope" && !/^[0-9a-f]{64}$/.test(rawSha)) {
+        return withCors(req, Response.json({ ok: false, error: "sha256_required", message: "ModelScope direct upload requires 64-char hex sha256" }, { status: 400 }));
+      }
+      if (rawSha && !/^[0-9a-f]{64}$/.test(rawSha)) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_sha256", message: "sha256 must be 64 lowercase hex chars" }, { status: 400 }));
+      }
+
+      const name = typeof body.name === "string" ? body.name.slice(0, 255) : "";
+      const mime = typeof body.mime === "string" && body.mime.trim() ? body.mime.trim().slice(0, 100) : "application/octet-stream";
+      const fileId = generateFileId();
+      const ext = sanitizeExt(name);
+      const dateBucket = getDateBucket();
+
+      const routeOpts = resolveCallerStorageRoute(req, url, authCtx);
+      const presigned = await presignStorageUpload(cfg, {
+        networkId: uploadNetId,
+        dateBucket,
+        fileId,
+        ext,
+        size,
+        sha256: rawSha,
+        mime,
+        route: routeOpts,
+      });
+      if (presigned.ok && (headersCarrySecret(presigned.upload?.headers, cfg.secrets)
+        || headersCarrySecret(presigned.fallback_upload?.headers, cfg.secrets))) {
+        if (size <= MAX_UPLOAD_BYTES) {
+          return withCors(req, Response.json({
+            ok: true,
+            mode: "hub",
+            max_file_bytes: MAX_UPLOAD_BYTES,
+            upload_url: "/api/upload",
+            fallback_reason: "storage_credential_not_shareable",
+          }));
+        }
+        return withCors(req, Response.json({
+          ok: false,
+          error: "storage_credential_not_shareable",
+          message: `这个存储（${presigned.provider}）不能把文件直传给客户端，只能经 Hub 上传，单个文件上限 ${Math.floor(MAX_UPLOAD_BYTES / 1024 / 1024)}MB。需要传更大的文件，请改用 S3 或阿里云 OSS 私有桶。`,
+        }, { status: 413 }));
+      }
+      if (!presigned.ok) {
+        // Degrade cleanly to Hub local /api/upload for transient upstream/storage outages when file fits Hub cap.
+        // Keep security/validation errors (4xx, e.g. SSRF blocks) loud and fail-closed.
+        if (presigned.status >= 500 && size <= MAX_UPLOAD_BYTES) {
+          return withCors(req, Response.json({
+            ok: true,
+            mode: "hub",
+            max_file_bytes: MAX_UPLOAD_BYTES,
+            upload_url: "/api/upload",
+            fallback_reason: presigned.error,
+          }));
+        }
+        return withCors(req, Response.json({ ok: false, error: presigned.error, message: presigned.message }, { status: presigned.status }));
+      }
+
+      const idxPath = indexEntryPath(fileId);
+      if (!idxPath) {
+        return withCors(req, Response.json({ ok: false, error: "index_path_error" }, { status: 500 }));
+      }
+      try {
+        mkdirSync(pathDirname(idxPath), { recursive: true });
+        const tmpIdx = `${idxPath}.tmp`;
+        writeFileSync(tmpIdx, JSON.stringify({
+          file_id: fileId,
+          date_bucket: dateBucket,
+          ext,
+          name,
+          mime,
+          size,
+          owner: authCtx?.username ?? null,
+          owner_id: authCtx?.userId ?? null,
+          network_id: uploadNetId,
+          ...(rawPurpose === DM_FILE_SCOPE ? { scope: DM_FILE_SCOPE } : {}),
+          status: "pending",
+          storage: presigned.storage_meta,
+          uploaded_at: new Date().toISOString(),
+        }, null, 2));
+        renameSync(tmpIdx, idxPath);
+      } catch (e: any) {
+        return withCors(req, Response.json({ ok: false, error: "index_write_failed", message: e?.message?.slice(0, 200) ?? "index write failed" }, { status: 500 }));
+      }
+
+      const res = Response.json({
+        ok: true,
+        mode: "direct",
+        provider: presigned.provider,
+        file_id: fileId,
+        max_file_bytes: cfg.max_file_bytes,
+        skip_upload: presigned.skip_upload,
+        upload: presigned.upload,
+        ...(presigned.fallback_upload ? { fallback_upload: presigned.fallback_upload } : {}),
+        ...(presigned.route ? { route: presigned.route } : {}),
+        complete_url: "/api/uploads/complete",
+      });
+      res.headers.set("Cache-Control", "no-store");
+      res.headers.set("Pragma", "no-cache");
+      return withCors(req, res);
+    }
+
+    if (url.pathname === "/api/uploads/complete" && req.method === "POST") {
+      const authErr = requireAuth(req, { allowQueryToken: false });
+      if (authErr) return withCors(req, authErr);
+
+      let body: Record<string, unknown>;
+      try {
+        const parsed = await req.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400 }));
+      }
+      const fileId = typeof body.file_id === "string" ? body.file_id.trim() : "";
+      if (!FILE_ID_REGEX.test(fileId)) {
+        return withCors(req, Response.json({ ok: false, error: "bad_file_id" }, { status: 400 }));
+      }
+      const idxPath = indexEntryPath(fileId);
+      if (!idxPath || !existsSync(idxPath)) {
+        return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
+      }
+      let entry: any;
+      try { entry = JSON.parse(readFileSync(idxPath, "utf-8")); } catch {
+        return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
+      }
+      if (!validateIndexEntry(entry) || !entry.storage) {
+        return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
+      }
+
+      const principal = resolvePrincipal(req, { allowQueryToken: false });
+      const isUploader =
+        principal.kind === "admin-utok"
+        || (principal.kind === "utok" && entry.owner_id === principal.userId)
+        || (principal.kind === "ntok" && entry.network_id === principal.boundNetworkId && entry.owner_id === principal.userId)
+        || (principal.kind === "dev-open-anon" && !entry.owner_id && !entry.network_id);
+      if (!isUploader) {
+        return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
+      }
+
+      if (entry.status !== "ready") {
+        if (!entry.network_id) {
+          return withCors(req, Response.json({ ok: false, error: "storage_network_missing" }, { status: 500 }));
+        }
+        const loaded = readActiveNetworkStorageConfig(entry.network_id, { requireEnabled: false });
+        if (!loaded.ok) {
+          return withCors(req, Response.json({ ok: false, error: loaded.error, message: loaded.message }, { status: loaded.status }));
+        }
+        if (!loaded.config) {
+          return withCors(req, Response.json({ ok: false, error: "storage_not_configured", message: "存储配置已清除" }, { status: 503 }));
+        }
+        const completed = await completeStorageUpload(loaded.config, {
+          fileId,
+          size: entry.size,
+          storage: entry.storage,
+        });
+        if (!completed.ok) {
+          return withCors(req, Response.json({ ok: false, error: completed.error, message: completed.message }, { status: completed.status }));
+        }
+
+        const updated = { ...entry, status: "ready", uploaded_at: new Date().toISOString() };
+        try {
+          const tmpIdx = `${idxPath}.tmp`;
+          writeFileSync(tmpIdx, JSON.stringify(updated, null, 2));
+          renameSync(tmpIdx, idxPath);
+        } catch (e: any) {
+          return withCors(req, Response.json({ ok: false, error: "index_write_failed", message: e?.message?.slice(0, 200) ?? "index write failed" }, { status: 500 }));
+        }
+      }
+
+      return withCors(req, Response.json({
+        ok: true,
+        file_id: fileId,
+        url: `/api/files/${fileId}`,
+        name: entry.name || `${fileId}${entry.ext || ""}`,
+        mime: entry.mime || "application/octet-stream",
+        size: entry.size,
+        storage_provider: entry.storage.provider,
+      }));
+    }
+
     if (url.pathname === "/api/upload" && req.method === "POST") {
       // #503 Finding 3 = Option A (lead 40be9845): every 4xx returned
       // BEFORE `req.formData()` drains the request body MUST include
@@ -5774,6 +7451,89 @@ return Bun.serve({
     // or dashboard-proxy path for /api/files MUST route through this
     // handler (via authorizeFileDownload) — do not duplicate the
     // allow-list inline, or the branches will drift.
+    // ── Direct download target resolution (0 file bytes through Hub) ──
+    // Matched BEFORE /api/files/:id so `/api/files/<id>/direct` resolves cleanly.
+    const fileDirectMatch = url.pathname.match(/^\/api\/files\/([^/]+)\/direct$/);
+    if (fileDirectMatch && req.method === "GET") {
+      const authErr = requireAuth(req, { allowQueryToken: false });
+      if (authErr) return withCors(req, authErr);
+
+      const fileId = decodeURIComponent(fileDirectMatch[1]);
+      if (!FILE_ID_REGEX.test(fileId)) {
+        return withCors(req, Response.json({ ok: false, error: "bad_file_id" }, { status: 400 }));
+      }
+      const idxPath = indexEntryPath(fileId);
+      if (!idxPath || !existsSync(idxPath)) {
+        return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
+      }
+      let entry: any;
+      try { entry = JSON.parse(readFileSync(idxPath, "utf-8")); } catch {
+        return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
+      }
+      if (!validateIndexEntry(entry) || entry.status === "pending") {
+        return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
+      }
+      if (!authorizeFileDownload(resolvePrincipal(req, { allowQueryToken: false }), normalizeEntry(entry), fileId)) {
+        return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
+      }
+      if (!entry.storage) {
+        const res = Response.json({
+          ok: true,
+          mode: "hub",
+          file_id: fileId,
+          url: `/api/files/${fileId}`,
+          name: entry.name || `${fileId}${entry.ext || ""}`,
+          mime: entry.mime || "application/octet-stream",
+          size: entry.size,
+        });
+        res.headers.set("Cache-Control", "private, no-store");
+        return withCors(req, res);
+      }
+      const directAuthCtx = resolveRequestAuth(req, { allowQueryToken: false });
+      const resolved = resolveStorageDownload(
+        entry.network_id,
+        entry.storage,
+        resolveCallerStorageRoute(req, url, directAuthCtx),
+        { filename: entry.name || `${fileId}${entry.ext || ""}` },
+      );
+      if (!resolved.ok) {
+        return withCors(req, Response.json({ ok: false, error: resolved.error, message: resolved.message }, { status: resolved.status }));
+      }
+      // Credentialed downloads (ModelScope) are streamed by the Hub; the token never leaves the server.
+      if (resolved.provider === "modelscope" || Object.keys(resolved.headers ?? {}).length > 0) {
+        const res = Response.json({
+          ok: true,
+          mode: "hub",
+          file_id: fileId,
+          url: `/api/files/${fileId}`,
+          name: entry.name || `${fileId}${entry.ext || ""}`,
+          mime: entry.mime || "application/octet-stream",
+          size: entry.size,
+        });
+        res.headers.set("Cache-Control", "private, no-store");
+        return withCors(req, res);
+      }
+      const res = Response.json({
+        ok: true,
+        mode: "direct",
+        provider: resolved.provider,
+        file_id: fileId,
+        url: resolved.url,
+        ...(resolved.fallback_url ? { fallback_url: resolved.fallback_url } : {}),
+        ...(resolved.route ? { route: resolved.route } : {}),
+        proxy_url: `/api/files/${fileId}?proxy=1`,
+        headers: resolved.headers,
+        expires_in: resolved.expires_in,
+        name: entry.name || `${fileId}${entry.ext || ""}`,
+        mime: entry.mime || "application/octet-stream",
+        size: entry.size,
+        sha256: entry.storage.sha256 || "",
+      });
+      res.headers.set("Cache-Control", "private, no-store");
+      res.headers.set("Pragma", "no-cache");
+      return withCors(req, res);
+    }
+
     const fileMatch = url.pathname.match(/^\/api\/files\/(.+)$/);
     if (fileMatch && (req.method === "GET" || req.method === "HEAD")) {
       // #501: file credentials must never travel in the URL. Query tokens
@@ -5800,9 +7560,9 @@ return Bun.serve({
         // (input refused at boundary, no enumeration).
         return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
       }
-      if (!validateIndexEntry(entry)) {
+      if (!validateIndexEntry(entry) || entry.status === "pending") {
         // #509 副指挥 66983a19: schema-invalid index (bucket "../etc",
-        // missing fields, wrong types) is also 404 — same discipline.
+        // missing fields, wrong types) or unfinalized pending upload is 404.
         return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
       }
 
@@ -5813,6 +7573,115 @@ return Bun.serve({
       // status code and headers are the authoritative signal).
       if (!authorizeFileDownload(resolvePrincipal(req, { allowQueryToken: false }), normalizeEntry(entry), fileId)) {
         return withCors(req, Response.json({ ok: false, error: "not_found" }, { status: 404 }));
+      }
+
+      // Remote-stored file fallback:
+      // - Normal OSS/S3: 302 redirect to short-lived presigned URL (0 Hub bytes).
+      // - Explicit `?proxy=1` (client/node direct download failed!) OR private ModelScope:
+      //   transparent authenticated stream proxy through Hub with automatic accelerate -> regional retry.
+      if (entry.storage) {
+        const fileAuthCtx = resolveRequestAuth(req, { allowQueryToken: false });
+        const resolved = resolveStorageDownload(
+          entry.network_id,
+          entry.storage,
+          resolveCallerStorageRoute(req, url, fileAuthCtx),
+          { filename: entry.name || `${fileId}${entry.ext || ""}` },
+        );
+        if (!resolved.ok) {
+          return withCors(req, Response.json({ ok: false, error: resolved.error, message: resolved.message }, { status: resolved.status }));
+        }
+        const safeFilename = (entry.name && /^[\x20-\x7e]+$/.test(entry.name))
+          ? entry.name
+          : `${fileId}${entry.ext || ""}`;
+        const hasAuthHeaders = Object.keys(resolved.headers).length > 0;
+        const forceProxy = url.searchParams.get("proxy") === "1" || url.searchParams.get("proxy") === "true";
+        if (!hasAuthHeaders && !forceProxy) {
+          if (req.method === "HEAD") {
+            return new Response(null, {
+              status: 200,
+              headers: {
+                ...corsHeaders(req),
+                "Content-Type": "application/octet-stream",
+                "Content-Length": String(entry.size),
+                "Content-Disposition": `attachment; filename="${safeFilename.replace(/"/g, "")}"`,
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, no-store",
+                "Accept-Ranges": "bytes",
+              },
+            });
+          }
+          return new Response(null, {
+            status: 302,
+            headers: {
+              ...corsHeaders(req),
+              Location: resolved.url,
+              "Cache-Control": "private, no-store",
+            },
+          });
+        }
+        const rangeHeader = req.headers.get("Range");
+        const upstreamHeaders: Record<string, string> = {
+          ...resolved.headers,
+          ...(rangeHeader ? { Range: rangeHeader } : {}),
+        };
+        const candidateUrls = resolved.fallback_url ? [resolved.url, resolved.fallback_url] : [resolved.url];
+        let upstream: Response | null = null;
+        let lastUpstreamStatus = 502;
+        let lastUpstreamErr: any = null;
+        for (let i = 0; i < candidateUrls.length; i++) {
+          try {
+            const attempt = await safeStorageFetch(candidateUrls[i], {
+              method: req.method,
+              headers: upstreamHeaders,
+              signal: AbortSignal.timeout(60_000),
+            });
+            if (attempt.ok || attempt.status === 206) {
+              upstream = attempt;
+              break;
+            }
+            lastUpstreamStatus = attempt.status;
+            await attempt.body?.cancel().catch(() => {});
+            if (i + 1 < candidateUrls.length) continue;
+          } catch (e: any) {
+            if (e instanceof StorageSsrfError) {
+              return withCors(req, Response.json(
+                { ok: false, error: e.code, message: e.message },
+                { status: 400 },
+              ));
+            }
+            lastUpstreamErr = e;
+            if (i + 1 < candidateUrls.length) continue;
+          }
+        }
+        if (!upstream) {
+          return withCors(req, Response.json(
+            {
+              ok: false,
+              error: "storage_upstream_error",
+              message: lastUpstreamErr
+                ? `远程存储拉取失败：${lastUpstreamErr?.message || lastUpstreamErr}`
+                : `远程存储返回 HTTP ${lastUpstreamStatus}`,
+            },
+            { status: !lastUpstreamErr && lastUpstreamStatus === 404 ? 404 : 502 },
+          ));
+        }
+        const headers: Record<string, string> = {
+          ...corsHeaders(req),
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": `attachment; filename="${safeFilename.replace(/"/g, "")}"`,
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "private, no-store",
+          "Accept-Ranges": "bytes",
+        };
+        const upstreamLen = upstream.headers.get("Content-Length");
+        if (upstreamLen) headers["Content-Length"] = upstreamLen;
+        else if (!rangeHeader) headers["Content-Length"] = String(entry.size);
+        const upstreamRange = upstream.headers.get("Content-Range");
+        if (upstreamRange) headers["Content-Range"] = upstreamRange;
+        return new Response(req.method === "HEAD" ? null : upstream.body, {
+          status: upstream.status,
+          headers,
+        });
       }
 
       // #509 defence-in-depth: pre-check date_bucket against BOTH
@@ -5924,7 +7793,7 @@ return Bun.serve({
       if (restAuth?.networkId) {
         taskNetId = restAuth.networkId;
       } else if (body.network_id) {
-        if (restAuth && !isAdmin && !getUserNetworkRole(restAuth.userId, body.network_id)) {
+        if (restAuth && !isAdmin && !restCallerNetworkRole(restAuth, body.network_id)) {
           return reject(withCors(req, Response.json({ ok: false, error: "access denied to requested network" }, { status: 403 })));
         }
         taskNetId = body.network_id;
@@ -6060,7 +7929,10 @@ return Bun.serve({
       // duplicate `meta.attachments` the client supplied. Validation
       // matches the MCP-side schema (max 20 entries, file_id regex,
       // size cap, etc.).
-      const attachmentsResult = validateAttachments((body as any).attachments ?? (body as any).meta?.attachments);
+      const attachmentsResult = validateAttachments(
+        (body as any).attachments ?? (body as any).meta?.attachments,
+        { maxBytes: MAX_REMOTE_UPLOAD_BYTES },
+      );
       if (!attachmentsResult.ok) {
         return reject(withCors(req, Response.json({ ok: false, error: "bad_attachments", message: attachmentsResult.error }, { status: 400 })));
       }
@@ -6081,7 +7953,15 @@ return Bun.serve({
       const metaWithParent = body.parent_task_id
         ? { ...(mergedMeta && typeof mergedMeta === "object" ? mergedMeta : {}), parent_source: "explicit" }
         : mergedMeta;
-      const metaJson = normalizeMetaJson(stampTaskAuthOrigin(metaWithParent, authOrigin));
+      const targetOwnerRow = targetNodeId
+        ? db.get<{ owner_user_id: string | null }>("SELECT owner_user_id FROM nodes WHERE node_id = ?1", [targetNodeId])
+        : null;
+      const senderIsNodeOwner =
+        authOrigin === "user"
+          && Boolean(restAuth?.userId)
+          && Boolean(targetOwnerRow?.owner_user_id)
+          && restAuth?.userId === targetOwnerRow?.owner_user_id;
+      const metaJson = normalizeMetaJson(stampTaskAuthOrigin(metaWithParent, authOrigin, { senderIsNodeOwner }));
 
       // Client-request-id idempotency, mirroring the MCP `send_task` tool
       // (tools.ts). The app/Dashboard mint one `meta.client_request_id` per
@@ -6403,7 +8283,7 @@ return Bun.serve({
       //    这一层单独防"有人把凭据塞进正文/标题/meta"。
       const messages = rows.map(redactMessageRow);
 
-      return withCors(req, Response.json({
+      return withCors(req, conditionalJson(req, {
         ok: true,
         messages,
         unread,
@@ -6412,7 +8292,7 @@ return Bun.serve({
         pending_count: unread,
         unread_by_agent: byAgent,
         unread_total: unreadTotal,
-      }));
+      }, { cache: false }));
     }
 
     // ── REST: recent messages (for Dashboard communication graph) ──
@@ -6444,7 +8324,9 @@ return Bun.serve({
         pendingCount = db.get<{ cnt: number }>(countSql, ...countParams)?.cnt ?? 0;
       }
 
-      return withCors(req, Response.json({ ok: true, messages: rows, ...(alias ? { pending_count: pendingCount ?? 0 } : {}) }));
+      // 2026-11-23 —— App 聊天页每 5s 轮询这条；加内容哈希 ETag（状态/正文/acked 变则 ETag 变），
+      // 客户端带 If-None-Match 时没变就 304（零正文、零 gzip）。
+      return withCors(req, conditionalJson(req, { ok: true, messages: rows, ...(alias ? { pending_count: pendingCount ?? 0 } : {}) }, { cache: false }));
     }
 
     // ── REST: ack per-user desktop messages (#1459 ① P3) ──
@@ -6619,7 +8501,7 @@ return Bun.serve({
     if (nodeDeleteMatch && req.method === "DELETE") {
       const ref = decodeURIComponent(nodeDeleteMatch[1]);
       const params: any[] = [ref, ref, ref];
-      let sql = "SELECT node_id, node_name, alias, network_id, department_id FROM nodes WHERE (node_id = ?1 OR node_name = ?2 OR alias = ?3)";
+      let sql = "SELECT node_id, node_name, alias, network_id, department_id, created_by_node_id, created_by_grant_by FROM nodes WHERE (node_id = ?1 OR node_name = ?2 OR alias = ?3)";
       sql = addNetworkScope(sql, params, restScope);
       sql += " ORDER BY updated_at DESC LIMIT 1";
       const node = db.get<any>(sql, ...params);
@@ -6634,7 +8516,52 @@ return Bun.serve({
       const nodeWriteDenied = restNodeDenied(req, restAuth, "DELETE /api/nodes/:id", nodeTargetVerdict(node.node_id));
       if (nodeWriteDenied) return nodeWriteDenied;
 
+      // #5975 红线 ②：节点绝不能绕过 delete_node 安全删除管线直接调 REST DELETE /api/nodes/:id 删节点。
+      // 仅保留老的手工启动非受权节点通过本机 `anet node delete` 删除自身的兼容路径（test516）。
+      if (restAuth?.networkId) {
+        const delCaller = resolveLifecycleCaller({
+          callerTokenIsNetwork: true,
+          callerTokenId: restAuth.tokenId,
+          callerAlias: restAuth.tokenName?.startsWith("node:") ? restAuth.tokenName.slice(5) : null,
+          enforceUserId: restAuth.userId,
+          networkId: node.network_id ?? restAuth.networkId,
+        });
+        if (
+          delCaller.kind === "node"
+          && (
+            delCaller.isNodeChild
+            || delCaller.hasLifecycleGrant
+            || delCaller.hasDeleteGrant
+            || !!node.created_by_node_id
+            || (delCaller.nodeId !== null && delCaller.nodeId !== node.node_id)
+          )
+        ) {
+          auditDelegatedLifecycle({
+            action: "node_delegated_lifecycle_denied",
+            networkId: node.network_id ?? restAuth.networkId,
+            actorNodeId: delCaller.nodeId,
+            actorAlias: delCaller.alias,
+            grantedByUserId: null,
+            grantCapability: "node_delete",
+            operation: "delete",
+            targetId: node.node_id,
+            targetAlias: node.alias,
+            departmentId: node.department_id ?? null,
+            outcome: "denied",
+            reason: "node_delete_must_use_safe_pipeline",
+          });
+          return withCors(req, Response.json({
+            ok: false,
+            error: "node_delete_must_use_safe_pipeline",
+            message: "节点不能直接调用 DELETE /api/nodes/:id 删除节点，请使用带二次确认与备份的 delete_node 安全删除工具（仅限授权范围内的节点创建子节点）。",
+          }, { status: 403 }));
+        }
+      }
+
       db.transaction(() => {
+        // #5975 补充要求 1（防孤儿）：若被删节点曾代理创建子节点，先将未归属人类的子节点归属到网络 owner/admin，再删行与清授权。
+        adoptOrphanChildrenOfDeletedNode(node.node_id, node.network_id ?? null);
+        deleteNodeGrants(node.node_id);
         db.run("DELETE FROM nodes WHERE node_id = ?1", [node.node_id]);
         clearNodeFromAgentTeams(node.node_id); // #764
         clearNodeFromRequirements(node.node_id); // #3277：卡上指向它的引用一并清掉
@@ -6703,20 +8630,56 @@ return Bun.serve({
       if (!netId) return withCors(req, Response.json({ ok: false, error: "network_required" }, { status: 400 }));
       const raw = Number(url.searchParams.get("since_hours") ?? 24);
       const sinceHours = Number.isFinite(raw) ? Math.max(1, Math.min(24 * 90, Math.floor(raw))) : 24;
-      const nodes = readTokenUsage(netId, sinceHours);
-      const totals = nodes.reduce((acc, r) => ({
-        input_tokens: acc.input_tokens + r.input_tokens,
-        output_tokens: acc.output_tokens + r.output_tokens,
-        // cache 单列：它可能是 total 的几百倍，绝不能加进 total
-        cache_read_tokens: acc.cache_read_tokens + r.cache_read_tokens,
-        total_tokens: acc.total_tokens + r.total_tokens,
-        cost_usd: Number((acc.cost_usd + r.cost_usd).toFixed(6)),
-      }), { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, total_tokens: 0, cost_usd: 0 });
+      const nodeIdRaw = (url.searchParams.get("node_id") ?? "").trim();
+      const filterNodeId = nodeIdRaw.length > 0 && nodeIdRaw.length <= 200 ? nodeIdRaw : null;
+      const readOpts = filterNodeId ? { nodeId: filterNodeId } : undefined;
+      const nodes = readTokenUsage(netId, sinceHours, readOpts);
+      const totals = sumTokenUsage(nodes);
+      const includeWindowsParam = (url.searchParams.get("include_windows") ?? "").trim().toLowerCase();
+      const windowsParam = (url.searchParams.get("windows") ?? "").trim().toLowerCase();
+      const wantWindows = includeWindowsParam === "1" || includeWindowsParam === "true" || windowsParam.length > 0;
+      const windows = wantWindows ? (() => {
+        const tokens = windowsParam ? windowsParam.split(",").map((t) => t.trim()).filter(Boolean) : [];
+        let wantH24 = includeWindowsParam === "1" || includeWindowsParam === "true";
+        let wantD7 = wantH24;
+        for (const t of tokens) {
+          if (t === "24h" || t === "h24" || t === "24") wantH24 = true;
+          else if (t === "7d" || t === "d7" || t === "168h" || t === "168") wantD7 = true;
+        }
+        if (!wantH24 && !wantD7) { wantH24 = true; wantD7 = true; }
+        const out: Record<string, { since_hours: number; nodes: ReturnType<typeof readTokenUsage>; totals: ReturnType<typeof sumTokenUsage> }> = {};
+        if (wantH24) {
+          const n24 = sinceHours === 24 ? nodes : readTokenUsage(netId, 24, readOpts);
+          out.h24 = { since_hours: 24, nodes: n24, totals: sinceHours === 24 ? totals : sumTokenUsage(n24) };
+        }
+        if (wantD7) {
+          const n7d = sinceHours === 168 ? nodes : readTokenUsage(netId, 168, readOpts);
+          out.d7 = { since_hours: 168, nodes: n7d, totals: sinceHours === 168 ? totals : sumTokenUsage(n7d) };
+        }
+        return out;
+      })() : undefined;
+      const includeSeriesParam = (url.searchParams.get("include_series") ?? "").trim().toLowerCase();
+      const includeSeries = includeSeriesParam === "1" || includeSeriesParam === "true";
+      const rawSeriesDays = url.searchParams.get("series_days") ?? url.searchParams.get("days");
+      const parsedSeriesDays = rawSeriesDays !== null && rawSeriesDays.trim() !== "" ? Number(rawSeriesDays) : 30;
+      const seriesDays = Number.isFinite(parsedSeriesDays) ? Math.max(1, Math.min(90, Math.floor(parsedSeriesDays))) : 30;
+      const includeBreakdownParam = (url.searchParams.get("include_breakdown") ?? "").trim().toLowerCase();
+      const includeBreakdown = includeBreakdownParam === "1" || includeBreakdownParam === "true";
       return withCors(req, Response.json({
         ok: true, network_id: netId, since_hours: sinceHours,
+        ...(filterNodeId ? { node_id: filterNodeId } : {}),
         // 空表也要说清口径：0 行可能因为「没人上报」，也可能因为「窗口里没用量」。
         note: nodes.length ? undefined : "这个窗口里没有任何节点上报过 token 用量（不是「用量为 0」）",
         nodes, totals,
+        ...(windows ? { windows } : {}),
+        ...(includeSeries ? {
+          hourly_24h: readTokenUsageHourly24h(netId, readOpts),
+          daily_30d: readTokenUsageDailySeries(netId, seriesDays, readOpts),
+        } : {}),
+        ...(includeBreakdown ? {
+          by_model: readTokenUsageByModel(netId, sinceHours, readOpts),
+          by_department: readTokenUsageByDepartment(netId, sinceHours, readOpts),
+        } : {}),
         // #3950 —— 分母。只有 1 行时，读表的人必须能分清「只有 1 台在干活」还是「只有 1 台有这能力」。
         coverage: tokenUsageCoverage(netId, nodes.length, (sql: string, ...params: any[]) => db.all(sql, ...params)),
       }));
@@ -6766,6 +8729,8 @@ return Bun.serve({
         ...(typeof snapshot.opencode_agent_current === "string" ? { agent: snapshot.opencode_agent_current } : {}),
         ...(Array.isArray(snapshot.opencode_agents) ? { agents: snapshot.opencode_agents } : {}),
         opencode_variant_config_capable: snapshot.opencode_variant_config_capable === true,
+        ...(snapshot.agy_hot_model_capable === true ? { agy_hot_model_capable: true } : {}),
+        ...(snapshot.agy_login_capable === true ? { agy_login_capable: true } : {}),
         flags: snapshot.flags ?? {},
         config_update_capable: snapshot.config_update_capable ?? false,
         // null = 这个节点从来没有被下发过配置（与「下发过但还没终局」是两件事）
@@ -7022,7 +8987,7 @@ return Bun.serve({
       // Role for member-脱敏 (admin/owner = full host_telemetry, others = masked)
       let isPrivileged = false;
       if (restAuth?.userId) {
-        const role = getUserNetworkRole(restAuth.userId, effectiveNetId);
+        const role = restCallerNetworkRole(restAuth, effectiveNetId);
         isPrivileged = role === "admin" || role === "owner";
       } else {
         // Network-token caller (no user) — treat as privileged within its network
@@ -7237,7 +9202,8 @@ return Bun.serve({
                         network_id, created_at, updated_at,
                         config_snapshot, lifecycle_state, avatar_url,
                         display_name, team, tags, description, attrs_revision, permission_mode, owner_user_id,
-                        department_id, peer_allowlist, tool_allowlist, rest_allowlist, inbox_allowlist
+                        department_id, peer_allowlist, tool_allowlist, rest_allowlist, inbox_allowlist,
+                        created_by_node_id, created_by_node_alias, created_by_grant_by
                  FROM nodes WHERE 1=1`;
       const params: any[] = [];
       sql = addAgentNetworkScope(sql, params, restScope, { alias: "alias", nodeId: "node_id" });
@@ -7371,14 +9337,52 @@ return Bun.serve({
         }
       })();
 
+      // #5975 防孤儿：批量补齐创建者节点的最新 alias 与人类授权人用户名（0 N+1，空集不发查询）。
+      const creatorAliasMap = new Map<string, string>();
+      const grantorNameMap = new Map<string, string>();
+      const creatorIds = [...new Set(rawRows.map((r) => r.created_by_node_id).filter((x): x is string => typeof x === "string" && x.length > 0))];
+      if (creatorIds.length > 0) {
+        const ph = creatorIds.map((_, i) => `?${i + 1}`).join(",");
+        for (const row of db.all<{ node_id: string; alias: string | null }>(
+          `SELECT node_id, alias FROM nodes WHERE node_id IN (${ph})`,
+          ...creatorIds,
+        )) {
+          if (row.alias) creatorAliasMap.set(row.node_id, row.alias);
+        }
+      }
+      if (!restAuth?.networkId) {
+        const grantorIds = [...new Set(rawRows.map((r) => r.created_by_grant_by).filter((x): x is string => typeof x === "string" && x.length > 0))];
+        if (grantorIds.length > 0) {
+          const ph = grantorIds.map((_, i) => `?${i + 1}`).join(",");
+          for (const row of db.all<{ user_id: string; username: string | null }>(
+            `SELECT user_id, username FROM users WHERE user_id IN (${ph})`,
+            ...grantorIds,
+          )) {
+            if (row.username) grantorNameMap.set(row.user_id, row.username);
+          }
+        }
+      }
+
       // RFC-041(#489):调用者能不能改这个节点的权限模式 —— 与 PUT /api/nodes/:id/permission-mode 同一判据
-      // (节点主人、网络 owner / admin、Hub 管理员;只给用户令牌)。客户端据此决定显示「权限」一行,不自己推导规则。
+      // (节点主人、网络 owner / admin、Hub 管理员及 #5975 授权人;只给用户令牌)。客户端据此决定显示「权限」一行,不自己推导规则。
       const netRoles = new Map<string, string | null>();
       const canSetPermissionMode = (r: Record<string, any>): boolean => {
         if (!restAuth || restAuth.networkId) return false;
         if (isAdmin || (r.owner_user_id && r.owner_user_id === restAuth.userId)) return true;
         if (!r.network_id) return false;
-        if (!netRoles.has(r.network_id)) netRoles.set(r.network_id, getUserNetworkRole(restAuth.userId, r.network_id));
+        if (!netRoles.has(r.network_id)) netRoles.set(r.network_id, restCallerNetworkRole(restAuth, r.network_id));
+        const role = netRoles.get(r.network_id) ?? null;
+        if (isActiveGrantorHuman(restAuth, r.created_by_grant_by, role, isAdmin)) return true;
+        return role === "owner" || role === "admin";
+      };
+      // #5867: Secret key names (such as missing_secret_keys after an exit-75 restart) are strictly
+      // owner/admin-only — regular members, viewers, and node tokens never receive them.
+      const callerIsHuman = restAuth ? isHumanToken(restAuth.tokenId) : false;
+      const canViewSecretMeta = (r: Record<string, any>): boolean => {
+        if (!restAuth || restAuth.networkId || !callerIsHuman) return false;
+        if (isAdmin) return true;
+        if (!r.network_id) return false;
+        if (!netRoles.has(r.network_id)) netRoles.set(r.network_id, restCallerNetworkRole(restAuth, r.network_id));
         const role = netRoles.get(r.network_id);
         return role === "owner" || role === "admin";
       };
@@ -7397,12 +9401,14 @@ return Bun.serve({
         const netId = networkId;
         if (!netId) return false;
         if (isAdmin) return true;
-        if (!workdirRoleCache.has(netId)) workdirRoleCache.set(netId, getUserNetworkRole(restAuth.userId, netId));
+        if (!workdirRoleCache.has(netId)) workdirRoleCache.set(netId, restCallerNetworkRole(restAuth, netId));
         const role = workdirRoleCache.get(netId);
-        if (role === "owner" || role === "admin") return true;
+        if (role === "owner") return true;
         if (!workdirScopeCache.has(netId)) workdirScopeCache.set(netId, userManageScope(netId, restAuth.userId));
         const scope = workdirScopeCache.get(netId)!;
         if (scope.kind === "global") return true;
+        // 默认管理员（没有部门授权）看全部；被授了「仅某部门」的管理员按下面的部门集合收窄。
+        if (role === "admin" && scope.deptIds.size === 0) return true;
         // 允许集合 = 被授的部门子树 ∪ 本人**负责**的部门子树（部门负责人的管辖不写在 user_grants 里）
         if (!workdirLedCache.has(netId)) workdirLedCache.set(netId, new Set(managedDepartmentIds(netId, restAuth.userId)));
         const allowed = new Set<string>([...scope.deptIds, ...workdirLedCache.get(netId)!]);
@@ -7523,6 +9529,9 @@ return Bun.serve({
           // #5125 —— fork 向导要显示「与源节点共用目录」。权限按 fork 那套逐行判定（不是整表一刀切）：
           // owner/admin 任意节点；部门负责人仅本管辖部门（含子部门）；其余（含节点令牌）一律 forbidden。
           ...workdirProjection(canViewWorkdir(r), readReportedWorkdir(parsedSnapshot)),
+          // #5332 —— 回合控制能力位：没上报 ⇒ null（客户端据此走白名单兜底，不要当成 false 的等价）
+          turn_interrupt_capable: typeof parsedSnapshot?.turn_interrupt_capable === "boolean" ? parsedSnapshot.turn_interrupt_capable : null,
+          turn_steer_capable: typeof parsedSnapshot?.turn_steer_capable === "boolean" ? parsedSnapshot.turn_steer_capable : null,
           // #5321 —— agy 模型清单 / 登录状态（只读投影；只对 antigravity 节点有意义，其它 runtime 为 null）
           agy_models: Array.isArray(parsedSnapshot?.agy_models)
             ? parsedSnapshot.agy_models.filter((m: unknown) => typeof m === "string" && m.length > 0 && m.length <= 200).slice(0, 200)
@@ -7530,6 +9539,12 @@ return Bun.serve({
           agy_login_state: parsedSnapshot?.agy_login_state === "logged_in" || parsedSnapshot?.agy_login_state === "needs_login"
             ? parsedSnapshot.agy_login_state
             : (parsedSnapshot?.agy_login_state === "unknown" ? "unknown" : null),
+          agy_login_capable: parsedSnapshot?.agy_login_capable === true ? true : null,
+          agy_hot_model_capable: parsedSnapshot?.agy_hot_model_capable === true ? true : null,
+          // #6022 —— agy 周额度与 5 小时剩余额度（严格白名单净化；非 agy 或老节点为 null）
+          agy_quota: sanitizeAgyQuota(parsedSnapshot?.agy_quota),
+          // #6046 —— OpenCode V2 会话上下文与用量快照（严格白名单净化；纯计数无正文/凭据，老节点为 null）
+          opencode_usage: sanitizeOpencodeUsage(parsedSnapshot?.opencode_usage),
           // 「CLI 在等一个选项」：与 workdir **同一套权限**。
           // 2026-11-22 review：codex_trust / claude_trust 的真实文本常带目录路径
           //（"Do you trust the files in this folder? <path>"），而 excerpt 只做 token 脱敏、
@@ -7560,6 +9575,70 @@ return Bun.serve({
           opencode_mode: opencodeMode,
           opencode_server: opencodeServer,
           launched_by_cli_version: launchedByCliVersion,
+          ...(() => {
+            const unsupported = vaultGrantUnsupportedReason(parsedSnapshot);
+            const rawDeliverable = parsedSnapshot?.secret_grants_deliverable_keys;
+            const restricted = Array.isArray(rawDeliverable);
+            const cleanedDeliverable = restricted
+              ? [...new Set(rawDeliverable.filter((k: unknown) => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k)))].sort().slice(0, 64)
+              : null;
+            const zeroDeliverable = cleanedDeliverable !== null && cleanedDeliverable.length === 0;
+            return {
+              secret_grants_capable: unsupported === null && !zeroDeliverable,
+              ...(unsupported === "external_secret_server_unsupported" ? { external_secret_server: true } : {}),
+              ...(restricted ? { secret_grants_restricted: true } : {}),
+              ...(cleanedDeliverable !== null && canViewSecretMeta(r)
+                ? { secret_grants_deliverable_keys: cleanedDeliverable }
+                : {}),
+            };
+          })(),
+          ...(() => {
+            if (!canViewSecretMeta(r)) return {};
+            const rawMissing = parsedSnapshot?.missing_secret_keys;
+            const cleaned = Array.isArray(rawMissing)
+              ? rawMissing.filter((k: unknown) => typeof k === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).slice(0, 64)
+              : [];
+            const rawReasons = parsedSnapshot?.missing_secret_key_reasons;
+            const cleanedReasons: Record<string, "revoked" | "never_set"> = {};
+            if (rawReasons && typeof rawReasons === "object" && !Array.isArray(rawReasons)) {
+              let count = 0;
+              for (const [k, v] of Object.entries(rawReasons as Record<string, unknown>)) {
+                if (count >= 64) break;
+                if (/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) && (v === "revoked" || v === "never_set")) {
+                  cleanedReasons[k] = v;
+                  count += 1;
+                }
+              }
+            }
+            return {
+              ...(cleaned.length > 0 ? { missing_secret_keys: cleaned } : {}),
+              ...(Object.keys(cleanedReasons).length > 0 ? { missing_secret_key_reasons: cleanedReasons } : {}),
+            };
+          })(),
+          ...(() => {
+            const rawUnavail = parsedSnapshot?.unavailable_models;
+            if (!Array.isArray(rawUnavail)) return {};
+            const cleaned = rawUnavail
+              .filter((m: unknown) => typeof m === "string" && /^[A-Za-z0-9._:/@*-]{1,128}$/.test(m.trim()))
+              .map((m: string) => m.trim())
+              .slice(0, 32);
+            return cleaned.length > 0 ? { unavailable_models: cleaned } : {};
+          })(),
+          ...(() => {
+            const state = parsedSnapshot?.vault_sync_boot_state;
+            const validState = state === "synced" || state === "offline_fallback" || state === "timeout_fallback"
+              ? state
+              : undefined;
+            const liveOrphans = typeof parsedSnapshot?.live_orphan_children === "number"
+              && Number.isInteger(parsedSnapshot.live_orphan_children)
+              && parsedSnapshot.live_orphan_children > 0
+              ? Math.min(64, parsedSnapshot.live_orphan_children)
+              : undefined;
+            return {
+              ...(validState ? { vault_sync_boot_state: validState } : {}),
+              ...(liveOrphans ? { live_orphan_children: liveOrphans } : {}),
+            };
+          })(),
           lifecycle_controllable,
           lifecycle_daemon_node_id: controllable.get(r.node_id) ?? null,
           ...(management ? (management.get(r.node_id) ?? { managed: "none", adoption: null }) : {}),
@@ -7579,12 +9658,20 @@ return Bun.serve({
           build_commit: buildCommitOf(r.node_id, r.alias, r.network_id),
           build_note: "null = 这个节点没有上报 build_commit（老版本节点不会报）；空字符串不出现",
           restart_readiness: restartReadiness(r.node_id, r.alias, r.network_id, role, r.lifecycle_state ?? null),
+          created_by_node_id: r.created_by_node_id ?? null,
+          created_by_node_alias: r.created_by_node_id
+            ? (creatorAliasMap.get(r.created_by_node_id) ?? r.created_by_node_alias ?? null)
+            : (r.created_by_node_alias ?? null),
+          created_by_grant_by: r.created_by_grant_by ?? null,
+          created_by_grant_by_username: (!restAuth?.networkId && r.created_by_grant_by)
+            ? (grantorNameMap.get(r.created_by_grant_by) ?? null)
+            : null,
         };
       });
       // #3665 —— 部门范围管理：被授予「只管某部门」的人，列表里只看得到范围内节点。
       // 口径：无授权/global ⇒ 原样返回；有 department 授权 ⇒ 按节点 department_id 过滤（含子部门，
       // 无部门节点不可见——只归 global，拍板口径，见 canUserManageNode）。
-      // 注意：owner/admin 走 manageScopeFrom 的 global 分支，不受影响。
+      // 注意：owner 不受影响；admin 只有被授了部门范围才收窄（2026-11-26 起，之前 admin 一律放行是 bug）。
       //
       // 2026-11-21 负责人 修：原来判「是不是人的请求」用的是 restAuth.networkId——但人类令牌
       // （utok_）**恒为 null**（只有节点令牌/network token 才绑网络，见 resolveRestNetworkScope
@@ -7595,13 +9682,67 @@ return Bun.serve({
         if (!restAuth?.userId) return rows;
         const netIdForScope = singleNetworkId(restScope);
         if (!netIdForScope) return rows;
-        const role = getUserNetworkRole(restAuth.userId, netIdForScope);
-        if (role === "owner" || role === "admin") return rows;
+        const role = restCallerNetworkRole(restAuth, netIdForScope);
+        // 管理员被授了「仅某部门」也收窄（见 userDeptScopeDenied 同日注释）；默认管理员没有部门授权，下面原样返回。
+        if (role === "owner") return rows;
         const scope = userManageScope(netIdForScope, restAuth.userId);
         if (scope.kind === "global" || scope.deptIds.size === 0) return rows;   // 没有任何管理授权 ⇒ 保持既有可见性（本 PR 只管「收窄」）
-        return rows.filter((r: any) => canUserManageNode(scope, r.department_id ?? null));
+        return rows.filter((r: any) =>
+          canUserManageNode(scope, r.department_id ?? null)
+          || (!restAuth.networkId && !!r.created_by_grant_by && r.created_by_grant_by === restAuth.userId));
       })();
       return withCors(req, Response.json({ ok: true, nodes: scopedRows, count: scopedRows.length }));
+    }
+
+    // ── REST: recall an un-answered task (#5502) ──
+    const taskRecallMatch = url.pathname.match(/^\/api\/tasks?\/([^/]+)\/recall$/);
+    if (taskRecallMatch && req.method === "POST") {
+      const taskId = decodeURIComponent(taskRecallMatch[1] ?? "");
+      const params: any[] = [taskId];
+      let sql = `SELECT ${TASK_REST_SELECT} FROM tasks WHERE task_id = ?1`;
+      sql = addAgentTimelineScope(sql, params, restScope, { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
+      sql += " LIMIT 1";
+      const task = db.get<any>(sql, ...params);
+      if (!task) {
+        return withCors(req, Response.json({ ok: false, error: "task_not_found", task_id: taskId }, { status: 404 }));
+      }
+      const taskNetId = typeof task.network_id === "string" && task.network_id ? task.network_id : singleNetworkId(restScope);
+      if (!canRestWriteNetwork(restAuth, taskNetId, isAdmin)) {
+        return withCors(req, Response.json({ ok: false, error: "permission_denied" }, { status: 403 }));
+      }
+      let actor = "dashboard";
+      if (restAuth?.networkId) {
+        const caller = nodeIdentity(restAuth.tokenId, restAuth.networkId);
+        const isSender = !!caller && (
+          (!!caller.nodeId && caller.nodeId === task.from_node_id)
+          || (!!task.from_name && caller.aliases.includes(String(task.from_name)))
+        );
+        if (!isSender) {
+          return withCors(req, Response.json({ ok: false, error: "recall_sender_only" }, { status: 403 }));
+        }
+        actor = caller.aliases[0] ?? caller.nodeId ?? "node";
+      } else {
+        const callerUsername = restAuth?.username ?? "";
+        const isNetOwner = !!(taskNetId && restAuth?.userId && db.get<any>(
+          "SELECT 1 FROM networks WHERE network_id = ?1 AND owner_id = ?2",
+          taskNetId,
+          restAuth.userId,
+        ));
+        const isSender = !!callerUsername && String(task.from_name ?? "") === callerUsername;
+        if (!isSender && !isAdmin && !isNetOwner) {
+          return withCors(req, Response.json({ ok: false, error: "recall_sender_only" }, { status: 403 }));
+        }
+        actor = callerUsername || "admin";
+      }
+      const outcome = recallTaskRecord(db, { task, actor });
+      if (!outcome.ok) {
+        return withCors(req, Response.json(
+          { ok: false, error: outcome.error, task_id: outcome.task_id, task_status: outcome.task_status },
+          { status: outcome.httpStatus },
+        ));
+      }
+      evictTaskStageMemory(taskNetId, taskId);
+      return withCors(req, Response.json(outcome));
     }
 
     // ── REST: single task lookup (V2) ──
@@ -7617,7 +9758,11 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "task_not_found", task_id: taskId }, { status: 404 }));
       }
       // #2884 —— 共享会话忙：读取时补上「排队 / 会话等待」拆解（幂等，不改写入）。
-      const task = withBusyElapsed(rawTask as any);
+      // #6059 —— 在途任务纯内存步骤历史回放：仅非终态且存在未过期内存 entry 时叠加，零 DB 写、无 entry 时零额外键。
+      const task = overlayTaskStageFromMemory(
+        typeof (rawTask as any).network_id === "string" ? (rawTask as any).network_id : null,
+        withBusyElapsed(rawTask as any),
+      );
       const taskNetworkId = typeof task.network_id === "string" ? task.network_id : null;
       const canonicalTarget = task.to_node_id
         ? null
@@ -7793,7 +9938,7 @@ return Bun.serve({
         return withCors(req, Response.json({ ok: false, error: "node_token_forbidden", message: "this endpoint is for humans (app wizard), not nodes" }, { status: 403 }));
       }
       // 权限只走这一个判定函数（会话标题与目录本身就是敏感信息）。
-      const viewerRole = restAuth.userId && target.network_id ? getUserNetworkRole(restAuth.userId, target.network_id) : null;
+      const viewerRole = restAuth.userId && target.network_id ? restCallerNetworkRole(restAuth, target.network_id) : null;
       const managesTarget = !!(restAuth.userId && target.network_id && target.department_id)
         && managedDepartmentIds(target.network_id, restAuth.userId).includes(target.department_id);
       const verdict = canListOpencodeSessions({
@@ -7848,7 +9993,7 @@ return Bun.serve({
       if (restAuth.networkId) return userTokenRequired(req);
       const row = getSessionRequest(db, decodeURIComponent(sessionReqMatch[1]));
       if (!row) return withCors(req, Response.json({ ok: false, error: "request_not_found" }, { status: 404 }));
-      const role = getUserNetworkRole(restAuth.userId ?? "", row.network_id);
+      const role = restCallerNetworkRole(restAuth, row.network_id);
       const isOwner = !!row.created_by && row.created_by === restAuth.userId;
       if (!isOwner && !(role === "owner" || role === "admin" || isAdmin)) {
         return withCors(req, Response.json({ ok: false, error: "request_not_found" }, { status: 404 }));
@@ -7860,6 +10005,189 @@ return Bun.serve({
       }
       if (row.status === "failed") return withCors(req, Response.json({ ok: false, status: row.status, error: row.error ?? "failed" }, { status: 502 }));
       return withCors(req, Response.json({ ok: true, status: row.status, pending: true }));
+    }
+
+    // #6070 — Long-polling read for `node_rules_requests` results (rules / skills / files / logs).
+    // Reuses the exact SEC-1, creator-token, stale-timeout, and `logs_tail` single-read purge
+    // semantics of MCP `get_rules_file_result`, without touching `tools/list`.
+    const rulesFileResultMatch = url.pathname.match(/^\/api\/rules-file-results\/([^/]+)$/);
+    if (rulesFileResultMatch && req.method === "GET") {
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      let requestId = "";
+      try {
+        requestId = decodeURIComponent(rulesFileResultMatch[1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400 }));
+      }
+      if (!requestId || requestId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400 }));
+      }
+      const caller = {
+        authCtx: headerAuth,
+        requestedNetworkId: url.searchParams.get("network_id"),
+        callerTokenIsNetwork: Boolean(headerAuth?.networkId) || rawCredential.startsWith("ntok_"),
+        callerTokenId: headerAuth?.tokenId ?? null,
+      };
+      const noStore = { "Cache-Control": "no-store" };
+      const initial = readRulesFileResult(requestId, caller);
+      if (!initial.ok || initial.terminal) {
+        return withCors(req, Response.json(initial.body, { status: initial.httpStatus, headers: noStore }));
+      }
+      const waitMs = clampRulesFileWaitMs(url.searchParams.get("wait_ms"));
+      if (waitMs <= 0) {
+        return withCors(req, Response.json(initial.body, { status: 200, headers: noStore }));
+      }
+      const remainingUntilStaleMs = Math.max(1, RULES_REQUEST_STALE_MS - initial.ageMs + 25);
+      const effectiveWaitMs = Math.min(waitMs, remainingUntilStaleMs);
+      const waitOutcome = await waitForRulesFileResult(requestId, effectiveWaitMs, req.signal);
+      if (waitOutcome === "aborted" || req.signal.aborted) {
+        // Client already disconnected: do not burn single-read `logs_tail` results.
+        return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: requestId }, { status: 499, headers: noStore }));
+      }
+      const finalResult = readRulesFileResult(requestId, caller);
+      return withCors(req, Response.json(finalResult.body, { status: finalResult.httpStatus, headers: noStore }));
+    }
+
+    // #6074 (#6072 PR2) — OpenCode V2 native Provider encrypted RPC relay (REST-only, 0 B tools/list).
+    const ocV2ProvClientPost = url.pathname.match(/^\/api\/nodes\/([^/]+)\/opencode-v2\/provider$/);
+    const ocV2ProvClientGet = url.pathname.match(/^\/api\/nodes\/([^/]+)\/opencode-v2\/provider\/([^/]+)$/);
+    const ocV2ProvNodePull = url.pathname.match(/^\/api\/node\/opencode-v2-provider-requests\/([^/]+)$/);
+    const ocV2ProvNodeAck = url.pathname.match(/^\/api\/node\/opencode-v2-provider-requests\/([^/]+)\/ack$/);
+
+    if ((ocV2ProvClientPost && req.method === "POST") || (ocV2ProvClientGet && req.method === "GET")) {
+      const noStore = { "Cache-Control": "no-store" };
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      const caller = {
+        authCtx: headerAuth,
+        rawCredential,
+        requestedNetworkId: url.searchParams.get("network_id"),
+      };
+      let nodeId = "";
+      try {
+        nodeId = decodeURIComponent((ocV2ProvClientPost ?? ocV2ProvClientGet)![1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+      if (!nodeId || nodeId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_node_id" }, { status: 400, headers: noStore }));
+      }
+
+      if (ocV2ProvClientPost && req.method === "POST") {
+        const cl = Number(req.headers.get("content-length") ?? "");
+        if (Number.isFinite(cl) && cl > OPENCODE_V2_PROVIDER_CLIENT_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+        }
+        let body: unknown;
+        try {
+          const rawText = await req.text();
+          if (Buffer.byteLength(rawText, "utf8") > OPENCODE_V2_PROVIDER_CLIENT_MAX_BODY_BYTES) {
+            return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+          }
+          body = rawText.trim() ? JSON.parse(rawText) : null;
+        } catch {
+          return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+        }
+        const created = createOpenCodeV2ProviderRequest(caller, nodeId, body);
+        if (!created.ok || created.terminal) {
+          return withCors(req, Response.json(created.body, { status: created.httpStatus, headers: noStore }));
+        }
+        const waitMs = clampOpenCodeV2ProviderWaitMs(
+          url.searchParams.get("wait_ms"),
+          OPENCODE_V2_PROVIDER_WAIT_DEFAULT_MS,
+        );
+        if (waitMs <= 0) {
+          return withCors(req, Response.json(created.body, { status: 200, headers: noStore }));
+        }
+        const remainingMs = Math.max(1, created.expiresAt - Date.now() + 25);
+        const waitOutcome = await waitForOpenCodeV2ProviderResult(
+          created.requestId,
+          Math.min(waitMs, remainingMs),
+          req.signal,
+        );
+        if (waitOutcome === "aborted" || req.signal.aborted) {
+          return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: created.requestId }, { status: 499, headers: noStore }));
+        }
+        const finalRes = readOpenCodeV2ProviderRequest(caller, nodeId, created.requestId);
+        return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
+      }
+
+      // GET /api/nodes/:nodeId/opencode-v2/provider/:requestId
+      let requestId = "";
+      try {
+        requestId = decodeURIComponent(ocV2ProvClientGet![2] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      if (!requestId || requestId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      const initial = readOpenCodeV2ProviderRequest(caller, nodeId, requestId);
+      if (!initial.ok || initial.terminal) {
+        return withCors(req, Response.json(initial.body, { status: initial.httpStatus, headers: noStore }));
+      }
+      const waitMs = clampOpenCodeV2ProviderWaitMs(url.searchParams.get("wait_ms"), 0);
+      if (waitMs <= 0) {
+        return withCors(req, Response.json(initial.body, { status: 200, headers: noStore }));
+      }
+      const remainingMs = Math.max(1, initial.expiresAt - Date.now() + 25);
+      const waitOutcome = await waitForOpenCodeV2ProviderResult(
+        requestId,
+        Math.min(waitMs, remainingMs),
+        req.signal,
+      );
+      if (waitOutcome === "aborted" || req.signal.aborted) {
+        return withCors(req, Response.json({ ok: false, error: "client_aborted", request_id: requestId }, { status: 499, headers: noStore }));
+      }
+      const finalRes = readOpenCodeV2ProviderRequest(caller, nodeId, requestId);
+      return withCors(req, Response.json(finalRes.body, { status: finalRes.httpStatus, headers: noStore }));
+    }
+
+    if ((ocV2ProvNodePull && req.method === "GET") || (ocV2ProvNodeAck && req.method === "POST")) {
+      const noStore = { "Cache-Control": "no-store" };
+      const headerAuthErr = requireAuth(req, { allowQueryToken: false });
+      if (headerAuthErr) return withCors(req, headerAuthErr);
+      const headerAuth = resolveRequestAuth(req, { allowQueryToken: false });
+      const rawCredential = requestToken(req, { allowQueryToken: false });
+      const nodeCaller = {
+        tokenId: headerAuth?.tokenId ?? null,
+        networkId: headerAuth?.networkId ?? null,
+        rawCredential,
+      };
+      let requestId = "";
+      try {
+        requestId = decodeURIComponent((ocV2ProvNodePull ?? ocV2ProvNodeAck)![1] ?? "").trim();
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      if (!requestId || requestId.length > 200) {
+        return withCors(req, Response.json({ ok: false, error: "invalid_request_id" }, { status: 400, headers: noStore }));
+      }
+      if (ocV2ProvNodePull && req.method === "GET") {
+        const pulled = pullOpenCodeV2ProviderRequest(nodeCaller, requestId);
+        return withCors(req, Response.json(pulled.body, { status: pulled.httpStatus, headers: noStore }));
+      }
+      const cl = Number(req.headers.get("content-length") ?? "");
+      if (Number.isFinite(cl) && cl > OPENCODE_V2_PROVIDER_ACK_MAX_BODY_BYTES) {
+        return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+      }
+      let ackBody: unknown;
+      try {
+        const rawText = await req.text();
+        if (Buffer.byteLength(rawText, "utf8") > OPENCODE_V2_PROVIDER_ACK_MAX_BODY_BYTES) {
+          return withCors(req, Response.json({ ok: false, error: "payload_too_large" }, { status: 413, headers: noStore }));
+        }
+        ackBody = rawText.trim() ? JSON.parse(rawText) : null;
+      } catch {
+        return withCors(req, Response.json({ ok: false, error: "invalid_json" }, { status: 400, headers: noStore }));
+      }
+      const acked = ackOpenCodeV2ProviderRequest(nodeCaller, requestId, ackBody);
+      return withCors(req, Response.json(acked.body, { status: acked.httpStatus, headers: noStore }));
     }
 
     if (url.pathname === "/api/tasks") {
@@ -7904,7 +10232,12 @@ return Bun.serve({
       sql += ` ORDER BY created_at DESC, task_id DESC LIMIT ?${params.length + 1}`;
       params.push(limit);
 
-      const rows = db.all<any>(sql, ...params).map((row: any) => withBusyElapsed(row));
+      const rows = db.all<any>(sql, ...params).map((row: any) =>
+        overlayTaskStageFromMemory(
+          typeof row.network_id === "string" ? row.network_id : null,
+          withBusyElapsed(row),
+        ),
+      );
       // Existing desktop clients implement their one-task detail read as
       // `/api/tasks?task_id=…&limit=1`. Keep broad list responses lean, but
       // enrich that exact-detail shape as well as `/api/tasks/:id`.
@@ -7913,15 +10246,18 @@ return Bun.serve({
           row.late_replies = listTaskLateReplies(db, String(row.task_id), typeof row.network_id === "string" ? row.network_id : null);
         }
       }
+      // 2026-11-23 —— 聊天页入站/出站轮询都走这里（to_name / from_name），加内容哈希 ETag：
+      // 任何会改变响应的状态（status / result / acked / late_replies / created_at…）变了 ETag 必变；
+      // 没变且客户端带 If-None-Match ⇒ 304 空体（省掉 691KB 正文与 ~48ms gzip）。
       if (skipStats) {
-        return withCors(req, Response.json({ ok: true, tasks: rows, count: rows.length }));
+        return withCors(req, conditionalJson(req, { ok: true, tasks: rows, count: rows.length }, { cache: false }));
       }
       const statsParams: any[] = [];
       let statsSql = "SELECT status, COUNT(*) as count FROM tasks WHERE 1=1";
       statsSql = addAgentTimelineScope(statsSql, statsParams, restScope, { from: "from_name", to: "to_name", fromNodeId: "from_node_id", toNodeId: "to_node_id" });
       statsSql += " GROUP BY status";
       const stats = db.all<any>(statsSql, ...statsParams);
-      return withCors(req, Response.json({ ok: true, tasks: rows, count: rows.length, stats }));
+      return withCors(req, conditionalJson(req, { ok: true, tasks: rows, count: rows.length, stats }, { cache: false }));
     }
 
     // ── REST: recent completions ──
@@ -8140,14 +10476,57 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
       console.log(`[commhub acked-unconfirmed] sweep failed: ${e?.message ?? e}`);
     }
   };
-  const ackedSweepTimer = setInterval(ackedSweep, 60 * 1000);
-  const emptyNodeGcTimer = setInterval(sweepEmptyNodes, 24 * 60 * 60 * 1000);
+  const ackedSweepTimer = setInterval(timedJob("acked-sweep", ackedSweep), 60 * 1000);
+  const emptyNodeGcTimer = setInterval(timedJob("empty-node-gc", sweepEmptyNodes), 24 * 60 * 60 * 1000);
+
+  // ANet Hub Phase 2/3 — proactive TTL expiry sweep + SSE push for elapsed secret grants.
+  const secretGrantTtlSweep = () => {
+    try {
+      const { notices } = sweepExpiredSecretGrants();
+      for (const n of notices) {
+        try {
+          pushEvent(n.alias, { type: "secret_grants_sync", grant_id: n.grantId, vault_key: n.vaultKey, action: "expire" }, n.networkId);
+        } catch {}
+      }
+    } catch (e: any) {
+      console.log(`[commhub secret-grants-ttl] sweep failed: ${e?.message ?? e}`);
+    }
+  };
+  const secretGrantTtlSweepTimer = setInterval(timedJob("secret-grants-ttl", secretGrantTtlSweep), 30 * 1000);
+  secretGrantTtlSweepTimer.unref?.();
+
+  // Orphaned external direct-upload `.index/<file_id>.json` (`status: "pending"`, >24h) GC.
+  // Runs async-chunked so scanning large `.index/` directories never stalls the event loop.
+  let pendingUploadGcRunning = false;
+  const sweepPendingUploads = () => {
+    if (pendingUploadGcRunning) return;
+    pendingUploadGcRunning = true;
+    void sweepStalePendingUploads({
+      deleteRemoteObject: (entry) => deleteExternalStorageObject(entry.network_id, entry.storage),
+    })
+      .then((r) => {
+        if (r.deleted > 0 || r.remoteFailed > 0) {
+          console.log(`[commhub pending-upload-gc] removed ${r.deleted} orphaned pending index file(s) older than ${r.ageHours}h (scanned=${r.scanned}, remoteDeleted=${r.remoteDeleted}, remoteFailed=${r.remoteFailed})`);
+        }
+      })
+      .catch((e: any) => {
+        console.log(`[commhub pending-upload-gc] sweep failed: ${e?.message ?? e}`);
+      })
+      .finally(() => {
+        pendingUploadGcRunning = false;
+      });
+  };
+  const pendingUploadGcBootTimer = setTimeout(sweepPendingUploads, 60 * 1000);
+  (pendingUploadGcBootTimer as any)?.unref?.();
+  const pendingUploadGcTimer = setInterval(timedJob("pending-upload-gc", sweepPendingUploads), 60 * 60 * 1000);
 
   // #2614 —— 事件循环停顿监测。放这里是因为 startHub() 才是“真的在跑一个 Hub”
   // 的入口（测试用 bootServer() 不会背这个 timer）。停顿日志与
   // `[commhub retention]` / `[commhub slow-sql]` 共用前缀族，便于一次 grep 出
   // “同一秒里 retention 跑了 10 秒 + 有两百个请求在排队”。
-  const eventLoopLagTimer = startEventLoopLagMonitor();
+  // 2026-11-23 —— 归因：每个 tick 抽干一次「本窗口按路由累计的耗时」，停顿日志带上前 5 条。
+  // 抽干只做清空，排序/取前 N 只在真停顿那次做，正常 tick 没有额外排序开销。
+  const eventLoopLagTimer = startEventLoopLagMonitor({ tickRoutes: takeTickRouteCosts });
 
   // #2664 —— 两个历史回填（node_id 映射 / task_terminal_events）原来在 import 阶段跑，
   // 生产实测合计约 3.5 秒，正好落在会话重连风暴窗口里。现在等监听稳定后再跑：
@@ -8176,7 +10555,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
     }
   };
   refreshBaseline();
-  const aliasBaselineTimer = setInterval(refreshBaseline, 60 * 60 * 1000);
+  const aliasBaselineTimer = setInterval(timedJob("alias-baseline", refreshBaseline), 60 * 60 * 1000);
 
   // Round-2/4 review ③ — stale session sweeper (coexists with the
   // retention sweeper above; different concerns + different cadences).
@@ -8193,7 +10572,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   // 只算确定性错误时 7 天 6 条（0.9/天）；把 timeout 也算进去会变成 35 条。
   const nodeFailureAlertMs = Number(process.env.COMMHUB_NODE_FAILURE_ALERT_MS) > 0
     ? Number(process.env.COMMHUB_NODE_FAILURE_ALERT_MS) : 5 * 60 * 1000;
-  const nodeFailureAlertTimer = setInterval(() => {
+  const nodeFailureAlertTimer = setInterval(timedJob("node-failure-alert", () => {
     try {
       const r = scanNodeFailureAlerts();
       if (r.alerts > 0) console.log(`[commhub node-failure-alert] sent ${r.alerts} alert(s): ${r.nodes.join(", ")}`);
@@ -8207,7 +10586,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
     } catch (e: any) {
       console.log(`[commhub node-auth-blocked-alert] failed: ${e?.message ?? e}`);
     }
-  }, nodeFailureAlertMs);
+  }), nodeFailureAlertMs);
   (nodeFailureAlertTimer as any).unref?.();
 
   // #2880 —— 空转排程巡检：默认**只记录**「本来会被暂停哪些」，不动作。
@@ -8216,7 +10595,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   // 🔴 「只在候选集合变化时打一行」——每 5 分钟打一次等于 288 行/天，
   //    那正是这套机制要治的噪音（2026-10-28 上线 15 分钟就打了 8 行才被发现）。
   let lastStarvedKey = "";
-  const scheduleStarvedTimer = setInterval(() => {
+  const scheduleStarvedTimer = setInterval(timedJob("schedule-starved", () => {
     try {
       const r = scanStarvedSchedules();
       if (r.paused.length > 0) {
@@ -8233,14 +10612,14 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
     } catch (e: any) {
       console.log(`[commhub schedule-starved] failed: ${e?.message ?? e}`);
     }
-  }, nodeFailureAlertMs);
+  }), nodeFailureAlertMs);
   (scheduleStarvedTimer as any).unref?.();
 
   // #2880 —— 节点级「不可服务」检测：窗口内忙类失败多、成功为零 ⇒ 这个节点现在投进去必然白等。
   // 与排程级分开：排程是「某条排程该停」，这里是「某台节点该暂时不投」。
   // 默认只记录；开启 COMMHUB_NODE_BUSY_CIRCUIT=1 才用于派发判断。
   let lastCircuitKey = "";
-  const nodeBusyCircuitTimer = setInterval(() => {
+  const nodeBusyCircuitTimer = setInterval(timedJob("node-busy-circuit", () => {
     try {
       const r = scanNodeBusyCircuit();
       if (!r.enabled) {
@@ -8255,7 +10634,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
     } catch (e: any) {
       console.log(`[commhub node-busy-circuit] failed: ${e?.message ?? e}`);
     }
-  }, nodeFailureAlertMs);
+  }), nodeFailureAlertMs);
   (nodeBusyCircuitTimer as any).unref?.();
 
   // #476 — the two legacy module-level intervals, now owned by startHub
@@ -8269,19 +10648,22 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
     ? Number(process.env.COMMHUB_TASK_PATROL_MS) : 5 * 60 * 1000;
   const deliveredStalePatrolMs = Number(process.env.COMMHUB_DELIVERED_STALE_PATROL_MS) > 0
     ? Number(process.env.COMMHUB_DELIVERED_STALE_PATROL_MS) : 5 * 1000;
-  const rateLimitSweepTimer = setInterval(sweepStaleRateLimits, rateLimitSweepMs);
-  const taskPatrolTimer = setInterval(() => { patrolExpiredTasks(); patrolOrphanTasks(); }, taskPatrolMs);
+  const rateLimitSweepTimer = setInterval(timedJob("ratelimit-sweep", sweepStaleRateLimits), rateLimitSweepMs);
+  const taskPatrolTimer = setInterval(() => { timedJob("task-expiry-patrol", patrolExpiredTasks)(); timedJob("task-orphan-patrol", patrolOrphanTasks)(); }, taskPatrolMs);
   patrolDeliveredStaleTasks();
-  const deliveredStalePatrolTimer = setInterval(patrolDeliveredStaleTasks, deliveredStalePatrolMs);
+  const deliveredStalePatrolTimer = setInterval(timedJob("delivered-stale-patrol", patrolDeliveredStaleTasks), deliveredStalePatrolMs);
   const scheduledTaskTimer = startScheduledTaskScheduler();
   // #492 —— 任务到期提醒(默认每 10 分钟;COMMHUB_DUE_REMINDERS=0 关掉)。bootServer 不起它,测试按需直接调 runDueReminders。
   const dueReminderTimer = startDueReminderTimer();
+  // #6074 —— OpenCode V2 Provider 短生命周期加密请求：启动时清历史残留过期密文 + 30s 周期兜底 sweep（配合单请求 unref timer）。
+  const ocV2ProviderSweepTimer = startOpenCodeV2ProviderSweepTimer();
 
   // The Bun.serve socket is what keeps the process alive; the periodic
   // jobs must not — otherwise a test (or a future caller) that stops the
   // server would still hang on live intervals it cannot reach.
   (retentionSweeperTimer as any)?.unref?.();
   (emptyNodeGcTimer as any)?.unref?.();
+  (pendingUploadGcTimer as any)?.unref?.();
   (eventLoopLagTimer as any)?.unref?.();
   (aliasBaselineTimer as any)?.unref?.();
   (staleSweeperTimer as any)?.unref?.();
@@ -8290,11 +10672,15 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
   (deliveredStalePatrolTimer as any)?.unref?.();
   (scheduledTaskTimer as any)?.unref?.();
   (dueReminderTimer as any)?.unref?.();
+  (ocV2ProviderSweepTimer as any)?.unref?.();
 
   // ── Graceful shutdown ───────────────────────────────
   function shutdown() {
     console.log("[commhub] shutting down...");
     clearInterval(retentionSweeperTimer);
+    clearInterval(emptyNodeGcTimer);
+    clearTimeout(pendingUploadGcBootTimer);
+    clearInterval(pendingUploadGcTimer);
     clearInterval(eventLoopLagTimer);
     clearInterval(aliasBaselineTimer);
     clearTimeout(deferredBackfillTimer);
@@ -8305,6 +10691,7 @@ export function startHub(opts?: { port?: number; hostname?: string }): ReturnTyp
     clearInterval(deliveredStalePatrolTimer);
     clearInterval(scheduledTaskTimer);
     if (dueReminderTimer) clearInterval(dueReminderTimer);
+    clearInterval(ocV2ProviderSweepTimer);
     db.close();
     process.exit(0);
   }

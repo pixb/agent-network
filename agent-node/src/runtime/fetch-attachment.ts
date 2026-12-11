@@ -49,6 +49,15 @@
 import { mkdirSync, statSync, writeFileSync, chmodSync, readdirSync, rmSync, existsSync, createWriteStream, lstatSync, realpathSync } from "node:fs";
 import { renameOverExistingSync } from "../shared/windows-rename-retry";
 import { join, extname, dirname, isAbsolute, relative, sep } from "node:path";
+import { probeDirectDownloadTarget } from "./direct-storage";
+import {
+  isInboundLocalAttachmentRelPath,
+  isSecretLocalAttachment,
+  LOCAL_ATTACHMENT_MAX_BYTES,
+  normalizeLocalRelPath,
+  resolveInboundLocalAttachment,
+} from "./local-attachment-path";
+import { hasOwnReplyIndexLocalRelPath } from "./local-reply-index";
 
 export const DEFAULT_MAX_BYTES = (() => {
   const env = process.env.COMMHUB_ATTACHMENT_MAX_BYTES;
@@ -71,12 +80,24 @@ export interface AttachmentDescriptor {
   mime?: string;
   name?: string;
   size?: number;
+  /** #6012 — normalized POSIX relative path under node project_dir (.anet/local-attachments/...). */
+  local_rel_path?: string;
+  /** #6012 — true when attachment was not uploaded to Hub (e.g. >12 MiB or pure local transfer). */
+  local_only?: boolean;
+  /** #6012 — optional owner node_id for multi-node same-machine verification. */
+  local_node_id?: string;
 }
 
 export interface ResolveAttachmentDeps {
   hubUrl: string;
   authToken: string;
   cacheDir: string;
+  /** #6012 — node project_dir used as root for controlled `.anet/local-attachments/` resolution. */
+  projectDir?: string;
+  /** #6012 — current node_id matched against `attachment.local_node_id` when both are provided. */
+  nodeId?: string;
+  /** #6012 follow-up — true when Hub-authenticated sender is this node's human owner (fail-closed default: false). */
+  trustedLocalAttachmentSender?: boolean;
   maxBytes?: number;
   /** Injectable for tests. Defaults to global fetch. */
   fetch?: typeof fetch;
@@ -87,7 +108,7 @@ export interface ResolveAttachmentDeps {
 }
 
 export type ResolveResult =
-  | { ok: true; localPath: string; cached: boolean; bytes: number }
+  | { ok: true; localPath: string; cached: boolean; bytes: number; source?: "local" | "hub" | "legacy_path" }
   | { ok: false; error: string; code: "no_file_id_no_path" | "file_id_invalid" | "size_exceeded" | "fetch_failed" | "write_failed" | "auth_failed" | "not_found" | "untrusted_local_path" };
 
 function trustedLocalRoots(deps: ResolveAttachmentDeps): string[] {
@@ -125,6 +146,9 @@ function trustedRegularLocalPath(path: string, deps: ResolveAttachmentDeps): str
 /**
  * Resolve one attachment to a local-fs path the LLM runtime can open.
  * Strategy:
+ *   0. local_rel_path present → resolve strictly inside `<projectDir>/.anet/local-attachments/`
+ *      (zero Hub/S3 fetch, supports >12 MiB & local_only; hard-rejects path injection/symlink/secrets;
+ *      falls back to Hub `file_id` only if file is absent on this host or belongs to another node)
  *   1. file_id present → fetch from hub /api/files/<file_id> (cache key)
  *   2. else if path is a trusted owner-local regular file → canonical path
  *   3. else → error (caller should drop the attachment with a log)
@@ -135,6 +159,70 @@ export async function resolveAttachmentToLocalPath(
 ): Promise<ResolveResult> {
   const fetchFn = deps.fetch ?? fetch;
   const maxBytes = deps.maxBytes ?? DEFAULT_MAX_BYTES;
+
+  // Path 0 — #6012 controlled local direct attachment (.anet/local-attachments/...)
+  if (typeof attachment.local_rel_path === "string" && attachment.local_rel_path.length > 0) {
+    const localMaxBytes = deps.maxBytes !== undefined
+      ? Math.min(deps.maxBytes, LOCAL_ATTACHMENT_MAX_BYTES)
+      : LOCAL_ATTACHMENT_MAX_BYTES;
+    if (deps.projectDir) {
+      const localRes = resolveInboundLocalAttachment({
+        projectDir: deps.projectDir,
+        localRelPath: attachment.local_rel_path,
+        localNodeId: attachment.local_node_id,
+        expectedNodeId: deps.nodeId,
+        displayName: attachment.name,
+        maxBytes: localMaxBytes,
+        trustedOwnerSender: deps.trustedLocalAttachmentSender === true,
+        isInOwnReplyIndex: (relPath) =>
+          deps.nodeId ? hasOwnReplyIndexLocalRelPath(deps.projectDir!, deps.nodeId, relPath) : false,
+      });
+      if (localRes.ok) {
+        return {
+          ok: true,
+          localPath: localRes.localPath,
+          cached: true,
+          bytes: localRes.bytes,
+          source: "local",
+        };
+      }
+      if (localRes.kind === "security_reject" || localRes.kind === "size_exceeded") {
+        // Never fall through on path injection, symlink/hardlink escape, missing node_id,
+        // untrusted sender, credential denylist hits, or size_exceeded.
+        return { ok: false, code: localRes.code, error: localRes.reason };
+      }
+      // File missing on this host or staged on another node: fall back to Hub file_id if available.
+      if (!attachment.file_id) {
+        return { ok: false, code: localRes.code, error: localRes.reason };
+      }
+    } else {
+      // Even without projectDir, reject malformed / outside-root / secret / unbound / untrusted local_rel_path loudly.
+      const normalized = normalizeLocalRelPath(attachment.local_rel_path);
+      const claimedNode = typeof attachment.local_node_id === "string" ? attachment.local_node_id.trim() : "";
+      const expectedNode = typeof deps.nodeId === "string" ? deps.nodeId.trim() : "";
+      if (
+        !normalized ||
+        !isInboundLocalAttachmentRelPath(normalized) ||
+        isSecretLocalAttachment(normalized, "", attachment.name) ||
+        !claimedNode ||
+        !expectedNode ||
+        deps.trustedLocalAttachmentSender !== true
+      ) {
+        return {
+          ok: false,
+          code: "untrusted_local_path",
+          error: "local_rel_path failed controlled attachment boundary validation",
+        };
+      }
+      if (!attachment.file_id) {
+        return {
+          ok: false,
+          code: "not_found",
+          error: "projectDir is not configured for local_rel_path resolution",
+        };
+      }
+    }
+  }
 
   // Path 1 — file_id available (the right way)
   if (attachment.file_id) {
@@ -149,7 +237,7 @@ export async function resolveAttachmentToLocalPath(
       try {
         const st = statSync(localPath);
         if (st.size === attachment.size) {
-          return { ok: true, localPath, cached: true, bytes: st.size };
+          return { ok: true, localPath, cached: true, bytes: st.size, source: "hub" };
         }
       } catch { /* fall through to refetch */ }
     }
@@ -162,7 +250,7 @@ export async function resolveAttachmentToLocalPath(
     if (localPath) {
       let bytes = 0;
       try { bytes = statSync(localPath).size; } catch { /* ok */ }
-      return { ok: true, localPath, cached: true, bytes };
+      return { ok: true, localPath, cached: true, bytes, source: "legacy_path" };
     }
     if (existsSync(attachment.path)) {
       return {
@@ -181,7 +269,7 @@ export async function resolveAttachmentToLocalPath(
   return { ok: false, code: "no_file_id_no_path", error: "attachment has neither file_id nor path" };
 }
 
-/** Internal — fetch /api/files/<id> with auth, size cap, atomic write. */
+/** Internal — prefer direct external storage via /api/files/<id>/direct, fall back to /api/files/<id>. */
 async function fetchAndCache(
   fileId: string,
   localPath: string,
@@ -190,24 +278,59 @@ async function fetchAndCache(
   maxBytes: number,
 ): Promise<ResolveResult> {
   const hubBase = deps.hubUrl.replace(/\/+$/, "");
-  const url = `${hubBase}/api/files/${encodeURIComponent(fileId)}`;
-  let res: Response;
-  try {
-    res = await fetchFn(url, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${deps.authToken}` },
-    });
-  } catch (e: any) {
-    return { ok: false, code: "fetch_failed", error: `fetch threw: ${e?.message || e}` };
+  const hubUrl = `${hubBase}/api/files/${encodeURIComponent(fileId)}`;
+
+  // Step 1: Probe /api/files/:id/direct so externally stored files bypass Hub bandwidth (0 Hub bytes).
+  let res: Response | null = null;
+  const probe = await probeDirectDownloadTarget({
+    hubUrl: deps.hubUrl,
+    authToken: deps.authToken,
+    fileId,
+    fetch: fetchFn,
+  });
+  if (probe.kind === "auth_failed") {
+    return { ok: false, code: "auth_failed", error: `hub refused fetch: HTTP ${probe.status}` };
   }
-  if (res.status === 401 || res.status === 403) {
-    return { ok: false, code: "auth_failed", error: `hub refused fetch: HTTP ${res.status}` };
+  if (probe.kind === "direct") {
+    const directCandidates = probe.fallbackUrl ? [probe.url, probe.fallbackUrl] : [probe.url];
+    for (const targetUrl of directCandidates) {
+      try {
+        const directRes = await fetchFn(targetUrl, {
+          method: "GET",
+          headers: probe.headers,
+        });
+        if (directRes.ok) {
+          res = directRes;
+          break;
+        } else {
+          try { await directRes.body?.cancel?.(); } catch { /* ignore */ }
+        }
+      } catch {
+        // Network issue talking directly to storage — try regional fallback or Hub proxy.
+      }
+    }
   }
-  if (res.status === 404) {
-    return { ok: false, code: "not_found", error: `hub has no file_id=${fileId}` };
-  }
-  if (!res.ok) {
-    return { ok: false, code: "fetch_failed", error: `hub returned HTTP ${res.status}` };
+
+  // Step 2: Hub fallback (local files, older Hubs, or direct-download failure via ?proxy=1 so OSS/S3 does not 302-loop).
+  if (!res) {
+    const fallbackHubUrl = probe.kind === "direct" ? `${hubUrl}?proxy=1` : hubUrl;
+    try {
+      res = await fetchFn(fallbackHubUrl, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${deps.authToken}` },
+      });
+    } catch (e: any) {
+      return { ok: false, code: "fetch_failed", error: `fetch threw: ${e?.message || e}` };
+    }
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, code: "auth_failed", error: `hub refused fetch: HTTP ${res.status}` };
+    }
+    if (res.status === 404) {
+      return { ok: false, code: "not_found", error: `hub has no file_id=${fileId}` };
+    }
+    if (!res.ok) {
+      return { ok: false, code: "fetch_failed", error: `hub returned HTTP ${res.status}` };
+    }
   }
 
   // Pre-check Content-Length — refuse before consuming bytes.
@@ -288,7 +411,7 @@ async function fetchAndCache(
     return { ok: false, code: "write_failed", error: `rename failed: ${e?.message || e}` };
   }
 
-  return { ok: true, localPath, cached: false, bytes };
+  return { ok: true, localPath, cached: false, bytes, source: "hub" };
 }
 
 /** Extension picker — prefers attachment.name's ext, falls back to a

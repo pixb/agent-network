@@ -13,6 +13,7 @@
 import { constants, openSync, closeSync, fstatSync, chmodSync, readFileSync, writeFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, lstatSync, renameSync, rmSync, cpSync, copyFileSync, unlinkSync, realpathSync, symlinkSync } from "fs";
 import { formatBuildLine, readPackageBuildInfo } from "../src/build-info";
 import { hasBorrowedV1Intent, readBorrowedLaunchConfig, waitForBorrowedLaunchHealth } from "../src/shared/opencode-borrowed-launch-health";
+import { isPrivateFile, privateFileFix } from "../src/shared/private-file";
 import { checkDaemonAnetBin, daemonAnetBinEnv, shouldPinDaemonOnNodeStart } from "../src/daemon-anet-bin.js";
 import { runDaemonAdopt } from "../src/daemon-adopt.js";
 import { readProviderInput, runDaemonProvider } from "../src/daemon-provider-command.js";
@@ -68,6 +69,17 @@ import { formatOfflineAges, parseHubTimestamp, summarizeOfflineAges } from "../s
 import { oneLineCell } from "../src/one-line-cell";
 import { padDisplayEnd } from "../src/display-width";
 import { formatMachineGroups, groupNodesByMachine, machineGroupsJson, parseNodeLsAllArgs, pickNetwork } from "../src/node-ls-all";
+import {
+  installHubSkillFromCli,
+  listHubSkills,
+  parseSkillInstallArgs,
+  parseSkillListArgs,
+  parseSkillSubmitArgs,
+  parseSkillUninstallArgs,
+  submitSkillToHub,
+  uninstallHubSkillFromCli,
+} from "../src/skill-cli";
+import { resolveExplicitCreateNetwork } from "../src/node-create-network";
 import { describeTarget as describeRemoteTarget, evaluateOutcome as evaluateRemoteOutcome, explainHubRefusal as explainRemoteHubRefusal, isRemoteInvocation, parseRemoteArgs, planRemote, precheck, resolveRemoteTarget, timeoutMessage as remoteTimeoutMessage, toolCall as remoteToolCall, type Observation as RemoteObservation, type RemoteVerb } from "../src/node-remote";
 import { parseCommhubToolResult } from "../src/commhub-response";
 import { formatHubTime } from "../src/hub-time-display";
@@ -80,6 +92,7 @@ import { bunInstallCacheDir, formatHubVersionBanner, isExactSemver, resolveHubSe
 import { nodeCountLine } from "../src/doctor-node-count";
 import { nodeNotFoundMessage } from "../src/node-not-found";
 import { columnWidth, lsHeaderRow, lsSeparatorRow, runtimeColumnWidth } from "../src/ls-columns";
+import { isAliasSseConnected } from "../src/sse-session-match";
 import { describeLocalProcess, LOCAL_VS_HUB_NOTE, type LocalProcessState } from "../src/local-process-state";
 import { daemonSubcommandRedirect, nodeSubcommandRedirect, projectSubcommandRedirect } from "../src/subcommand-redirect";
 import { OPENCODE_KEYLESS_FREE_MODEL_NOTE, opencodeFreeTierSafePresetWarning } from "../src/opencode-free-tier";
@@ -90,6 +103,7 @@ import { mergeProfilePatch, droppedProfileKeys } from "../src/profile-merge";
 import { backfillOpencodeGeneration, stampOpencodeGeneration } from "../src/opencode-generation-record";
 import {
   applyOpencodeGenerationCreateOption,
+  opencodeCreateMissingCliWarnings,
   opencodeGenerationInstallCommand,
   opencodeStartGenerationRefusal,
 } from "../src/opencode-generation-create";
@@ -103,7 +117,7 @@ import { PassThrough } from "stream";
 import { checkbox, confirm, select } from "@inquirer/prompts";
 import { ensureGitignoreRule, ensureGitignoreRules } from "../src/gitignore-writeback";
 import { superviseChild } from "../src/supervise-child";
-import { encodeCwd } from "../src/project-key";
+import { claudeProjectKeys, encodeCwd } from "../src/project-key";
 import { buildOpencodeSmokeEnv } from "../src/opencode-smoke-env";
 import {
   OPENCODE_AGENT_NODE_SPEC,
@@ -113,6 +127,7 @@ import {
   PAIRED_AGENT_NODE_VERSION,
   agentNodeHelpSupportsCodexAppServer,
   agentNodeHelpSupportsOpencode,
+  isPreviewChannelAgentNodePackage,
   nodeEngineWarning,
   opencodeExactPairInstallCommand,
   pairInfo,
@@ -123,7 +138,11 @@ import {
   validateAgentNodePackageEntrypoint,
 } from "../src/opencode-agent-node-pair";
 import { siblingAgentNodeEntrypoint } from "../src/sibling-agent-node";
-import { hardenOpencodeAgentNodeEnv } from "../src/opencode-launch-env";
+import {
+  deleteAnetManagedChildEnvInPlace,
+  hardenOpencodeAgentNodeEnv,
+  stripAnetManagedChildEnv,
+} from "../src/opencode-launch-env";
 import {
   clearOpencodeAuthJson,
   findOpencodePreset,
@@ -889,7 +908,7 @@ async function ensureLocalHubRunning(hub: string): Promise<void> {
     try {
       const child = spawn(process.execPath, reinvokeArgv(["hub", "start", "--port", hubPort], false), {
         cwd: process.cwd(), detached: true, windowsHide: true,
-        stdio: ["ignore", fd, fd], env: { ...process.env },
+        stdio: ["ignore", fd, fd], env: stripAnetManagedChildEnv(process.env),
       });
       child.unref();
     } catch (e) {
@@ -1013,7 +1032,7 @@ async function windowsManagedProcess(
   let child;
   try {
     child = spawn(command, argv, {
-      cwd: process.cwd(), env, detached: true, windowsHide: true,
+      cwd: process.cwd(), env: stripAnetManagedChildEnv(env), detached: true, windowsHide: true,
       stdio: ["ignore", fd, fd], shell,
     });
     child.unref();
@@ -1330,7 +1349,7 @@ async function startWindowsCodexCopresence(
     );
     const tui = spawn(opts.codexBin, tuiArgs, {
       cwd: process.cwd(),
-      env: { ...process.env, ...codexCopresenceStageEnv(opts.configEnv, { CODEX_HOME: opts.codexHome, ANET_NODE_MARKER: marker }) },
+      env: stripAnetManagedChildEnv({ ...process.env, ...codexCopresenceStageEnv(opts.configEnv, { CODEX_HOME: opts.codexHome, ANET_NODE_MARKER: marker }) }),
       stdio: "inherit", windowsHide: false, shell: true,
     });
     await new Promise<void>((resolve, reject) => {
@@ -2376,7 +2395,26 @@ async function startCopresenceOrchestration(nodeId: string, opts: CopresenceOpti
   if (freshDeferred) console.log(`[anet]    state:     connected; shared thread binds when you begin the first TUI message (Dashboard tasks retry until then)`);
 }
 
-async function startOpencodeCopresenceOrchestration(nodeId: string, hubOverride?: string): Promise<void> {
+/** Exits with what is wrong and how to fix it, before anything is stopped or started. */
+function assertSharedOpencodeServerProfile(profile: Profile): void {
+  if (!profile.opencodeSharedServerUrl && !profile.opencodeSharedServerPasswordFile) return;
+  const url = profile.opencodeSharedServerUrl;
+  const passwordFile = profile.opencodeSharedServerPasswordFile;
+  if (profile.opencodeGeneration !== "v2" || !url || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url)
+    || !passwordFile || !isAbsolute(passwordFile) || !existsSync(passwordFile)) {
+    console.error("[anet] ❌ Shared OpenCode Server config requires V2, loopback URL and existing absolute password file; no sessions were stopped.");
+    process.exit(1);
+  }
+  // 权限位只在 Linux/macOS 上有意义；Windows 上改查访问控制列表（src/shared/private-file.ts）。
+  const passwordVerdict = isPrivateFile(passwordFile);
+  if (!passwordVerdict.ok) {
+    console.error(`[anet] ❌ Shared OpenCode Server password file must be a private regular file (${passwordVerdict.detail}); no sessions were stopped.`);
+    console.error(`[anet]    ${privateFileFix(passwordFile, process.platform, passwordVerdict.currentUserSid)}`);
+    process.exit(1);
+  }
+}
+
+async function startOpencodeCopresenceOrchestration(nodeId: string, hubOverride?: string, newSession = false): Promise<void> {
   const resolved = resolveNodeRef(nodeId);
   if (!resolved) {
     console.error(`Node "${nodeId}" not found. Create it first: anet node create ${nodeId}`);
@@ -2399,20 +2437,7 @@ async function startOpencodeCopresenceOrchestration(nodeId: string, hubOverride?
     console.error(`[anet] ❌ ${generationRefusal}`);
     process.exit(1);
   }
-  if (resolved.profile.opencodeSharedServerUrl || resolved.profile.opencodeSharedServerPasswordFile) {
-    const url = resolved.profile.opencodeSharedServerUrl;
-    const passwordFile = resolved.profile.opencodeSharedServerPasswordFile;
-    if (resolved.profile.opencodeGeneration !== "v2" || !url || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url)
-      || !passwordFile || !isAbsolute(passwordFile) || !existsSync(passwordFile)) {
-      console.error("[anet] ❌ Shared OpenCode Server config requires V2, loopback URL and existing absolute password file; no sessions were stopped.");
-      process.exit(1);
-    }
-    const passwordStat = statSync(passwordFile);
-    if (!passwordStat.isFile() || (passwordStat.mode & 0o077) !== 0) {
-      console.error("[anet] ❌ Shared OpenCode Server password file must be a private regular file; no sessions were stopped.");
-      process.exit(1);
-    }
-  }
+  assertSharedOpencodeServerProfile(resolved.profile);
   if (!tmuxAvailable()) {
     console.error(`[anet] ❌ OpenCode --copresence requires tmux.`);
     process.exit(1);
@@ -2454,7 +2479,10 @@ async function startOpencodeCopresenceOrchestration(nodeId: string, hubOverride?
     `export ANET_COPRESENCE_BRIDGE=1`,
     `exec > >(tee -a ${shellQuote(bridgeLog)}) 2>&1`,
     `exec ${cliPrefix} node start ${shellQuote(resolved.id)}`
-      + (hubOverride ? ` --hub ${shellQuote(hubOverride)}` : ""),
+      + (hubOverride ? ` --hub ${shellQuote(hubOverride)}` : "")
+      // The bridge is the process that picks resume vs fresh: without this the user's
+      // --new-session was dropped and the node silently resumed its saved session.
+      + (newSession ? " --new-session" : ""),
   ].join(" ; ");
   execTmux([
     "new-session", "-d", "-s", bridgeSession, "-c", process.cwd(),
@@ -2574,11 +2602,11 @@ const DEFAULT_SKILL_CATALOG_URL = "https://www.anet.sh/skillhub/catalog.json";
 
 function sessionFileExists(uuid: string, cwd: string = process.cwd()): boolean {
   if (!uuid) return false;
-  return existsSync(join(homedir(), ".claude", "projects", encodeCwd(cwd), `${uuid}.jsonl`));
+  return claudeProjectDirs(cwd).some((dir) => existsSync(join(dir, `${uuid}.jsonl`)));
 }
 
-function claudeProjectDir(cwd: string = process.cwd()): string {
-  return join(homedir(), ".claude", "projects", encodeCwd(cwd));
+function claudeProjectDirs(cwd: string = process.cwd()): string[] {
+  return claudeProjectKeys(cwd).map((key) => join(homedir(), ".claude", "projects", key));
 }
 
 interface ClaudeSessionInfo { id: string; mtimeMs: number; sizeBytes: number; summary: string; }
@@ -2652,22 +2680,20 @@ function copresenceCreateOptTruthy(v: string | boolean | undefined): boolean {
 // belong to this directory. Newest first. Shared by `anet session ls` and the
 // `anet node create` resume picker (#115).
 function listClaudeSessions(cwd: string = process.cwd()): ClaudeSessionInfo[] {
-  const dir = claudeProjectDir(cwd);
-  if (!existsSync(dir)) return [];
-  const out: ClaudeSessionInfo[] = [];
-  for (const f of readdirSync(dir)) {
-    if (!f.endsWith(".jsonl")) continue;
-    const full = join(dir, f);
-    let st;
-    try { st = statSync(full); } catch { continue; }
-    out.push({
-      id: f.replace(/\.jsonl$/, ""),
-      mtimeMs: st.mtimeMs,
-      sizeBytes: st.size,
-      summary: parseSessionSummary(full),
-    });
+  const out = new Map<string, ClaudeSessionInfo>();
+  for (const dir of claudeProjectDirs(cwd)) {
+    if (!existsSync(dir)) continue;
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith(".jsonl")) continue;
+      const id = f.replace(/\.jsonl$/, "");
+      if (out.has(id)) continue; // Claude's own key comes first.
+      const full = join(dir, f);
+      let st;
+      try { st = statSync(full); } catch { continue; }
+      out.set(id, { id, mtimeMs: st.mtimeMs, sizeBytes: st.size, summary: parseSessionSummary(full) });
+    }
   }
-  return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return [...out.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
 // #115 — `anet node create` resume picker. Returns a session id to bind, or
@@ -2771,10 +2797,10 @@ async function fetchSseConnectionCount(hub: string): Promise<number | null> {
 //   "yes"     — every alias has ≥1 connection (verified)
 //   "no"      — detail readable, at least one alias not yet connected
 //   "unknown" — detail not readable; cannot assert either way
-async function sseAllConnected(hub: string, aliases: string[]): Promise<"yes" | "no" | "unknown"> {
+async function sseAllConnected(hub: string, aliases: string[], networkId?: string | null): Promise<"yes" | "no" | "unknown"> {
   const detail = await fetchSseSessions(hub);
   if (!detail.ok) return "unknown";
-  return aliases.every(a => (detail.sessions[a] || 0) >= 1) ? "yes" : "no";
+  return aliases.every(a => isAliasSseConnected(detail.sessions, a, networkId)) ? "yes" : "no";
 }
 
 let warnedCorruptGlobal = false;
@@ -2965,7 +2991,7 @@ import {
   type RuntimeName,
 } from "../src/normalize-runtime";
 import { describeStaleRuntimeSupport } from "../src/daemon-runtime-staleness";
-import { windowsRuntimeSupported } from "../src/windows-runtime";
+import { windowsOpencodeSharedNode, windowsRuntimeSupported, windowsStartRefusal } from "../src/windows-runtime";
 import { openWindowsSdkEvidenceSession } from "../src/windows-sdk-stop-evidence";
 import { findEnvironAliasMatches } from "../src/environ-alias";
 import { describeGrokBuildDrift, parseGrokBuildFromLog, parseGrokBuildFromVersionOutput } from "../src/grok-build-drift";
@@ -2974,7 +3000,7 @@ import { finalExitCode, markFailed, markUsageError } from "../src/cli-exit";
 import { describeHubRemoval, removeNodeFromHub } from "../src/node-delete-hub";
 import { COMMAND_HELP, NODE_DELETE_USAGE, lookupCommandHelp } from "../src/cli-help";
 import { formatNodePerm, hasNodePermChange, NODE_PERM_USAGE, parseNodePermArgs, runNodePerm, type NodePermResult } from "../src/node-perm";
-import { nodeSecretFileModeWarning, nodeSecretFilePath, readNodeSecretKeys, removeNodeSecret, writeNodeSecret } from "../src/node-secret-file";
+import { nodeSecretFileModeWarning, nodeSecretFilePath, readNodeSecretKeys, readNodeSecretsEnv, removeNodeSecret, writeNodeSecret } from "../src/node-secret-file";
 import { errorText, formatTopLevelError, hubErrorText, nodeTokenReissueError, hubReachReason, isNetworkError, maskSecret, redactSecretFields, redactSecrets } from "../src/cli-errors";
 import { defaultHubStopProbes, resolveHubListener, stopHub, type HubPidRecord } from "../src/hub-stop";
 export { normalizeRuntime, type RuntimeName };
@@ -4404,12 +4430,7 @@ function resolvePreviewAgentNodeEntrypoint(resolverEnv: NodeJS.ProcessEnv): stri
 
   const packageJsonPath = join(packageRoot, "package.json");
   const pkg = JSON.parse(readFileSync(packageJsonPath, "utf8"));
-  if (
-    pkg?.name !== "@sleep2agi/agent-node"
-    || typeof pkg?.version !== "string"
-    || !pkg.version.includes("-preview.")
-    || pkg?.publishConfig?.tag !== "preview"
-  ) {
+  if (!isPreviewChannelAgentNodePackage(pkg)) {
     throw new Error("resolved agent-node package is not a preview-channel candidate");
   }
 
@@ -4636,14 +4657,26 @@ function assertStartCompatibility(runtime: RuntimeName, profile?: Profile, nodeI
       console.error(`[anet] ❌ ${refusal}`);
       process.exit(1);
     }
-    const check = checkOpencodeGenerationBinary("v2");
-    if (!check.ok) {
-      console.error(`[anet] Incompatible OpenCode v2 runtime.`);
-      console.error(`[anet] ${check.hint}`);
-      process.exit(1);
+    if (process.platform === "win32") {
+      // #3812: on Windows the node never launches `opencode`; it connects to a Server that is
+      // already running, and that Server's version is checked when the node connects.
+      if (!windowsOpencodeSharedNode(profile)) {
+        console.error("[anet] ❌ On Windows an OpenCode node connects to an OpenCode V2 Server already running on this computer.");
+        console.error("[anet]    Start one, record it in %USERPROFILE%\\.anet\\opencode-shared-server.json, then create the node again.");
+        process.exit(1);
+      }
+      console.warn(`[anet] ⚠ OpenCode v2 co-presence PREVIEW (shared Server ${profile.opencodeSharedServerUrl}): every local tool is enabled (flags.opencodeUnsafeTools=true); trusted tasks only.`);
+      opencodeLaunchIdentity = null;
+    } else {
+      const check = checkOpencodeGenerationBinary("v2");
+      if (!check.ok) {
+        console.error(`[anet] Incompatible OpenCode v2 runtime.`);
+        console.error(`[anet] ${check.hint}`);
+        process.exit(1);
+      }
+      console.warn(`[anet] ⚠ OpenCode v2 co-presence PREVIEW (${check.binary}): every local tool is enabled (flags.opencodeUnsafeTools=true); trusted tasks only.`);
+      opencodeLaunchIdentity = { binary: check.binary, version: check.version };
     }
-    console.warn(`[anet] ⚠ OpenCode v2 co-presence PREVIEW (${check.binary}): every local tool is enabled (flags.opencodeUnsafeTools=true); trusted tasks only.`);
-    opencodeLaunchIdentity = { binary: check.binary, version: check.version };
     try {
       resolveOpencodeAgentNodeLaunchPlan();
     } catch (error: any) {
@@ -4752,7 +4785,11 @@ function printGrokCopresenceWarning(
   }
 }
 
-function checkRuntimeDependency(runtime: RuntimeName, phase: "create" | "start") {
+function checkRuntimeDependency(
+  runtime: RuntimeName,
+  phase: "create" | "start",
+  depOpts?: { opencodeGeneration?: "v1" | "v2"; hasOpencodeSharedServer?: boolean },
+) {
   if (runtime === "claude-code-cli") {
     const claudeInstalled = commandExists("claude");
     if (!claudeInstalled && phase === "create") {
@@ -4780,8 +4817,12 @@ function checkRuntimeDependency(runtime: RuntimeName, phase: "create" | "start")
       console.warn(`[anet] Install exact pair: ${opencodeExactPairInstallCommand()}`);
     }
     if (phase === "create" && !commandExists("opencode")) {
-      console.warn(`[anet] Warning: opencode CLI not found in PATH.`);
-      console.warn(`[anet] Install (exact): ${opencodeExactInstallCommand(OPENCODE_PINNED_VERSION)}`);
+      for (const line of opencodeCreateMissingCliWarnings(depOpts?.opencodeGeneration, {
+        hasSharedServer: depOpts?.hasOpencodeSharedServer,
+        v1InstallCommand: opencodeExactInstallCommand(OPENCODE_PINNED_VERSION),
+      })) {
+        console.warn(line);
+      }
     }
     return;
   }
@@ -4931,12 +4972,89 @@ async function fetchSkillContent(entry: SkillCatalogEntry, catalogUrl: string): 
   return text;
 }
 
+async function resolveSkillHubContext(networkFlag?: string): Promise<{ hub: string; token: string; networkId: string } | null> {
+  const gc = loadGlobal();
+  const hub = (gc.hub || "").replace(/\/+$/, "");
+  const token = String(gc.token || "");
+  if (!hub || !token) {
+    console.error("[anet] Not logged in. Run: anet login");
+    markFailed();
+    return null;
+  }
+  if (token.startsWith("ntok_")) {
+    console.error("[anet] The saved login is a node token; skill Hub commands require a user login. Run: anet login");
+    markFailed();
+    return null;
+  }
+  const headers = { Authorization: `Bearer ${token}` };
+  let netsBody: any = null;
+  let netsStatus = 0;
+  let reachReason: string | undefined;
+  try {
+    const r = await fetch(`${hub}/api/networks`, { headers, signal: AbortSignal.timeout(20_000) });
+    netsStatus = r.status;
+    netsBody = await r.json().catch(() => null);
+    if (!r.ok || !Array.isArray(netsBody?.networks)) {
+      console.error(`[anet] Could not list your networks: HTTP ${r.status}${netsBody ? ` (${hubErrorText(netsBody)})` : ""}`);
+      if (r.status === 401) console.error("  Next: anet login");
+      markFailed();
+      return null;
+    }
+  } catch (e: any) {
+    reachReason = hubReachReason(e);
+    console.error(`[anet] Could not list your networks: ${reachReason}`);
+    markFailed();
+    return null;
+  }
+  const pick = pickNetwork(netsBody.networks, networkFlag ?? null, gc.network_id);
+  if (!pick.ok) {
+    console.error(`[anet] ${pick.error}`);
+    markFailed();
+    return null;
+  }
+  void netsStatus;
+  return { hub, token, networkId: pick.network.network_id };
+}
+
 async function skillCommand() {
   const sub = args[1];
+  const rest = args.slice(2);
   const verbose = args.includes("--verbose") || args.includes("-v");
   if (sub === "list" || sub === "ls") {
-    const { catalog } = await loadSkillCatalog(verbose);
+    const flags = parseSkillListArgs(rest);
+    if (flags.error) { console.error(`[anet] ${flags.error}`); markUsageError(); return; }
+    const gc = loadGlobal();
+    const usePublic = flags.publicOnly || Boolean(process.env.ANET_SKILL_CATALOG_URL?.trim()) || !gc.hub || !gc.token || String(gc.token).startsWith("ntok_");
+    if (!usePublic) {
+      const ctx = await resolveSkillHubContext(flags.network);
+      if (!ctx) return;
+      const listed = await listHubSkills({ hubUrl: ctx.hub, token: ctx.token }, { networkId: ctx.networkId, query: flags.query });
+      if (!listed.ok || !listed.body) {
+        console.error(`[anet] Could not list Hub skills: ${listed.error || `HTTP ${listed.status}`}`);
+        markFailed();
+        return;
+      }
+      const skills = [...listed.body.skills].sort((a, b) => (a.slug || "").localeCompare(b.slug || ""));
+      if (flags.json) {
+        console.log(JSON.stringify({ ok: true, source: "hub", network_id: ctx.networkId, skills }, null, 2));
+        return;
+      }
+      if (skills.length === 0) {
+        console.log("No skills found.");
+        return;
+      }
+      for (const s of skills) {
+        const syncTag = s.auto_sync_network ? " [auto-sync]" : "";
+        console.log(`${s.slug}\t${s.name || ""}\t${s.version || ""}\t${s.status || "published"}${syncTag}\t${s.description || ""}`);
+      }
+      return;
+    }
+    const { catalog } = await loadSkillCatalog(flags.verbose);
     const skills = [...(catalog.skills || [])].sort((a, b) => (a.slug || "").localeCompare(b.slug || ""));
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: true, source: "public", skills }, null, 2));
+      return;
+    }
     if (skills.length === 0) {
       console.log("No skills found.");
       return;
@@ -4944,7 +5062,7 @@ async function skillCommand() {
     for (const s of skills) {
       console.log(`${s.slug}\t${s.name || ""}\t${s.description || ""}\t${s.version || ""}`);
     }
-    if (verbose) console.error(`[anet] Cache path: ${skillCachePath()}`);
+    if (flags.verbose) console.error(`[anet] Cache path: ${skillCachePath()}`);
     return;
   }
   if (sub === "show") {
@@ -4977,9 +5095,99 @@ async function skillCommand() {
     if (verbose) console.error(`[anet] Verified sha256: ${entry.content_sha256}`);
     return;
   }
+  if (sub === "install") {
+    const flags = parseSkillInstallArgs(rest);
+    if (flags.error) { console.error(`[anet] ${flags.error}`); markUsageError(); return; }
+    const ctx = await resolveSkillHubContext(flags.network);
+    if (!ctx) return;
+    try {
+      const result = await installHubSkillFromCli(
+        { hubUrl: ctx.hub, token: ctx.token },
+        {
+          networkId: ctx.networkId,
+          slug: flags.slug!,
+          version: flags.version,
+          runtime: flags.runtime,
+          ctx: { workDir: process.cwd(), home, codexHome: process.env.CODEX_HOME },
+        },
+      );
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      const linked = result.linked_dirs.length > 0 ? ` (linked: ${result.linked_dirs.join(", ")})` : "";
+      console.log(`Installed ${result.slug}@${result.version} [${result.action}] -> ~/.anet/skills/${result.slug}${linked}`);
+      if (result.runtime_skill_scope === "host_shared" && result.shared_runtime) {
+        console.log(`Scope: host_shared (shared_runtime=${result.shared_runtime} — shared by all ${result.shared_runtime} nodes and local CLI on this machine)`);
+      } else {
+        console.log(`Scope: ${result.runtime_skill_scope}`);
+      }
+      for (const w of result.warnings) console.error(`[anet] Warning: ${w}`);
+    } catch (e: any) {
+      console.error(`[anet] ${e?.message || e}`);
+      markFailed();
+    }
+    return;
+  }
+  if (sub === "uninstall") {
+    const flags = parseSkillUninstallArgs(rest);
+    if (flags.error) { console.error(`[anet] ${flags.error}`); markUsageError(); return; }
+    try {
+      const result = await uninstallHubSkillFromCli({
+        slug: flags.slug!,
+        runtime: flags.runtime,
+        ctx: { workDir: process.cwd(), home, codexHome: process.env.CODEX_HOME },
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      if (!result.removed && result.unlinked_dirs.length === 0) {
+        console.log(`Skill not installed: ${result.slug}`);
+      } else {
+        const unlinked = result.unlinked_dirs.length > 0 ? ` (unlinked: ${result.unlinked_dirs.join(", ")})` : "";
+        console.log(`Uninstalled ${result.slug}${unlinked}`);
+      }
+    } catch (e: any) {
+      console.error(`[anet] ${e?.message || e}`);
+      markFailed();
+    }
+    return;
+  }
+  if (sub === "submit") {
+    const flags = parseSkillSubmitArgs(rest);
+    if (flags.error) { console.error(`[anet] ${flags.error}`); markUsageError(); return; }
+    const ctx = await resolveSkillHubContext(flags.network);
+    if (!ctx) return;
+    try {
+      const result = await submitSkillToHub(
+        { hubUrl: ctx.hub, token: ctx.token },
+        {
+          networkId: ctx.networkId,
+          filePath: flags.filePath!,
+          slug: flags.slug,
+          name: flags.name,
+          description: flags.description,
+          version: flags.version,
+        },
+      );
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      console.log(`Submitted ${result.slug}@${result.version} (status: ${result.status}${result.skill_id ? `, id: ${result.skill_id}` : ""})`);
+    } catch (e: any) {
+      console.error(`[anet] ${e?.message || e}`);
+      markFailed();
+    }
+    return;
+  }
   console.log(`Usage:
-  anet skill list [--verbose]
-  anet skill show <slug> [--verbose]`);
+  anet skill list [--json] [--public] [--verbose]
+  anet skill show <slug> [--verbose]
+  anet skill install <slug> [--version <v>] [--runtime <rt>] [--json]
+  anet skill uninstall <slug> [--runtime <rt>] [--json]
+  anet skill submit <path/to/SKILL.md> [--slug <slug>] [--name <name>] [--version <v>] [--json]`);
 }
 
 function printHelp() {
@@ -5133,8 +5341,11 @@ Other:
   anet network ls             List my networks
   anet network create <name>  Create a network
   anet network use <name>     Switch to a network
-  anet skill list             List public SkillHub skills
-  anet skill show <slug>      Print a skill's SKILL.md (sha256 verified)
+  anet skill list             List Hub (or public) SkillHub skills
+  anet skill show <slug>      Print a public skill's SKILL.md (sha256 verified)
+  anet skill install <slug>   Install a Hub skill into ~/.anet/skills and hot-link runtimes
+  anet skill uninstall <slug> Safely uninstall a Hub-managed skill
+  anet skill submit <file>    Submit a local SKILL.md to Hub SkillHub
   anet license                Show license status + limits
   anet activate <key>         Activate license key
   anet logs <name>            Show recent agent logs
@@ -5592,9 +5803,20 @@ function createProfileFromOpts(id: string, opts: ReturnType<typeof parseOpts>): 
 // process.env and FATAL-fails the parent CLI when the referenced var is
 // missing — same UX as agent-node's own resolver, just earlier in the chain
 // so we don't fork into a crashing child.
-function resolveProfileEnv(profileEnv: Record<string, any> | undefined, home: string, dotenvMap?: Record<string, string>, scopedEnv?: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = Object.fromEntries(Object.entries(scopedEnv ?? {})
-    .filter(([key]) => !Object.hasOwn(process.env, key)));
+function resolveProfileEnv(
+  profileEnv: Record<string, any> | undefined,
+  home: string,
+  dotenvMap?: Record<string, string>,
+  scopedEnv?: Record<string, string>,
+  opts?: { includeScopedInEnv?: boolean; allowMissingEnvRefs?: boolean; missingRefsOut?: string[] },
+): Record<string, string> {
+  // For agent-node launches (default), do NOT pre-inject scopedEnv (vault-grants / node-secrets /
+  // daemon scoped-secrets) into childEnv: agent-node loads them itself after capturing
+  // bootShadowedSecretKeys, so hot rotation/revocation and exit-75 respawns work cleanly.
+  // Only non-agent-node direct spawns (e.g. claude-code-cli) opt in via includeScopedInEnv.
+  const out: Record<string, string> = opts?.includeScopedInEnv
+    ? Object.fromEntries(Object.entries(scopedEnv ?? {}).filter(([key]) => !Object.hasOwn(process.env, key)))
+    : {};
   if (!profileEnv || typeof profileEnv !== "object") return out;
   for (const [k, v] of Object.entries(profileEnv)) {
     if (typeof v === "string") {
@@ -5604,15 +5826,28 @@ function resolveProfileEnv(profileEnv: Record<string, any> | undefined, home: st
     if (v && typeof v === "object" && typeof (v as any)._envRef === "string") {
       const refName = (v as any)._envRef;
       // #193 envRef Option A — priority: explicit shell env > per-node
-      // .anet/nodes/<id>/.env file. Closes the wizard-create-then-start
-      // deadlock without forcing the user to manually `export` before start;
-      // existing shell env still wins, so prior-working setups don't change.
-      const refVal = process.env[refName] ?? dotenvMap?.[refName];
+      // .anet/nodes/<id>/.env file > scoped secret store.
+      const fromOuterOrDotenv = process.env[refName] ?? dotenvMap?.[refName];
+      const fromScoped = scopedEnv?.[refName];
+      const refVal = fromOuterOrDotenv ?? fromScoped;
       if (refVal === undefined || refVal === "") {
-        console.error(`[anet] FATAL: config.json env.${k} references env var "${refName}" but it is not set in this shell or in .anet/nodes/<id>/.env.`);
-        console.error(`[anet]        Fix: export ${refName}=<your-value>  then re-run anet node start`);
-        console.error(`[anet]        (or restore .anet/nodes/<id>/.env from your secrets manager)`);
+        if (opts?.allowMissingEnvRefs) {
+          if (opts.missingRefsOut && !opts.missingRefsOut.includes(refName)) {
+            opts.missingRefsOut.push(refName);
+          }
+          console.warn(`[anet] warning: config.json env.${k} references missing secret "${refName}" on respawn; continuing without it`);
+          continue;
+        }
+        console.error(`[anet] FATAL: config.json env.${k} references env var "${refName}" but it is not set in this shell, .anet/nodes/<id>/.env, or secrets.env.`);
+        console.error(`[anet]        Fix: export ${refName}=<your-value>  or run \`anet node secret set <alias> ${refName}\`, then re-run \`anet node start\`.`);
+        console.error(`[anet]        (or restore .anet/nodes/<id>/.env / secrets.env from your secrets manager)`);
         process.exit(1);
+      }
+      if (!opts?.includeScopedInEnv && !fromOuterOrDotenv && fromScoped) {
+        // Delegate BOTH same-name ({ K: {_envRef: "K"} }) and cross-name ({ FOO: {_envRef: "K"} })
+        // references backed solely by scoped/vault secrets to agent-node so launcher childEnv never
+        // shadows them and hotSecretsController can rotate/revoke both K and derived aliases.
+        continue;
       }
       out[k] = refVal;
       continue;
@@ -5622,18 +5857,56 @@ function resolveProfileEnv(profileEnv: Record<string, any> | undefined, home: st
   return out;
 }
 
+// Reads ONLY .anet/nodes/<id>/.env (never scoped/vault secret stores).
+function loadRawNodeDotenv(nodeId: string): Record<string, string> {
+  const path = join(nodesDir(), nodeId, ".env");
+  repairPrivateFilePermissions(path);
+  if (!existsSync(path)) return {};
+  try {
+    return parseNodeDotenv(readFileSync(path, "utf-8"));
+  } catch { return {}; }
+}
+
+function loadRawOpencodeNodeDotenv(nodeId: string): Record<string, string> {
+  const raw = readOpencodePrivateProfileFile(join(nodesDir(), nodeId), ".env");
+  return raw === undefined ? {} : parseNodeDotenv(raw);
+}
+
+// #5944 — Merge scoped secret stores (`vault-grants.json` / `node-secrets.json` /
+// `scoped-secrets.json`) with per-node `secrets.env` (0600, written by daemon
+// `create_node` env_refs and `anet node secret set`) for agent-node launcher
+// `_envRef` validation/delegation ONLY (initial start + exit-75 respawn).
+// Precedence matches agent-node (`agent-node/src/cli.ts:829-869`): process.env >
+// .env > secrets.env > scoped/vault-grants. Never pre-injected into agent-node
+// childEnv, and never wired into claude-code-cli or codex copresence.
+function loadLauncherScopedAndSecretsEnv(
+  nodeDir: string,
+  opts?: { allowUnsafeSecrets?: boolean },
+): Record<string, string> {
+  const secretsRead = readNodeSecretsEnv(nodeDir);
+  let secretsValues: Record<string, string> = {};
+  if (secretsRead.kind === "ok") {
+    secretsValues = secretsRead.values;
+  } else if (secretsRead.kind === "unsafe") {
+    if (opts?.allowUnsafeSecrets) {
+      console.warn(`[anet] warning: ${secretsRead.reason}。${secretsRead.hint}`);
+    } else {
+      console.error(`[anet] ❌ ${secretsRead.reason}`);
+      console.error(`[anet]    下一步：${secretsRead.hint}`);
+      process.exit(1);
+    }
+  }
+  const scoped = readScopedNodeEnv(nodeDir);
+  return { ...scoped, ...secretsValues };
+}
+
 // #193 envRef Option A — read a node's per-node secret store from
 // .anet/nodes/<id>/.env (mode 600, gitignored). Parses KEY=VALUE lines, one
 // per line, no quotes, no shell expansion. Returns {} if the file is missing
 // or unreadable. Caller logs the *key count* — never the values.
 function loadNodeDotenv(nodeId: string): Record<string, string> {
   const scoped = readScopedNodeEnv(join(nodesDir(), nodeId));
-  const path = join(nodesDir(), nodeId, ".env");
-  repairPrivateFilePermissions(path);
-  if (!existsSync(path)) return scoped;
-  try {
-    return { ...scoped, ...parseNodeDotenv(readFileSync(path, "utf-8")) };
-  } catch { return scoped; }
+  return { ...scoped, ...loadRawNodeDotenv(nodeId) };
 }
 
 function parseNodeDotenv(raw: string): Record<string, string> {
@@ -5652,8 +5925,7 @@ function parseNodeDotenv(raw: string): Record<string, string> {
 
 function loadOpencodeNodeDotenv(nodeId: string): Record<string, string> {
   const scoped = readScopedNodeEnv(join(nodesDir(), nodeId));
-  const raw = readOpencodePrivateProfileFile(join(nodesDir(), nodeId), ".env");
-  return { ...scoped, ...(raw === undefined ? {} : parseNodeDotenv(raw)) };
+  return { ...scoped, ...loadRawOpencodeNodeDotenv(nodeId) };
 }
 
 // OpenCode stores the node secret file through the private-profile reader.
@@ -5771,7 +6043,8 @@ function rewritePlainSecretsToEnvRef(nodeId: string, profile: Profile): void {
     else mkdirSync(nodeDir, { recursive: true });
     // Creation is a fresh OpenCode boundary: never preserve old PATH,
     // NODE_OPTIONS, or ANET_* entries from a pre-existing dotenv.
-    const merged = isOpencode ? {} : loadNodeDotenv(nodeId);
+    // Never pull readScopedNodeEnv (vault-grants / node-secrets) into plaintext .env!
+    const merged = isOpencode ? {} : loadRawNodeDotenv(nodeId);
     for (const { refName, value } of rewrites) merged[refName] = value;
     const body = Object.entries(merged).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
     if (isOpencode) writeOpencodePrivateProfileFile(nodeDir, ".env", body);
@@ -6701,7 +6974,10 @@ Telegram setup:
   }
   writeOpencodePresetIfRequested(id, profile, opts);
   materializeRuntimeProviderOrExit(id, stagedProvider);
-  checkRuntimeDependency(normalizeRuntime(profile), "create");
+  checkRuntimeDependency(normalizeRuntime(profile), "create", {
+    opencodeGeneration: opencodeGenerationOfConfig(profile),
+    hasOpencodeSharedServer: Boolean(profile.opencodeSharedServerUrl),
+  });
 
   console.log(`\n[anet] Created node "${id}" (${normalizeRuntime(profile)})`);
   if (telegramConfig) console.log(`[anet] ✅ Telegram channel added`);
@@ -6963,12 +7239,46 @@ async function createCommand(idOverride?: string) {
     }
   }
 
-  // Network selection. A headless bootstrap can safely recover a missing
-  // network_id only when the authenticated user has exactly one writable
-  // network. Multiple candidates are never guessed; interactive callers may
-  // choose, while non-interactive callers get an actionable fail-closed error
-  // below. This also repairs legacy/token-only global configs (#467).
-  if (!opts.network && gc.token && gc.hub) {
+  // Network selection. An explicit `--network <id|name>` always resolves
+  // against GET /api/networks (fail-closed) and targets that network for this
+  // node without mutating the user's saved default network. Otherwise, a
+  // headless bootstrap can safely recover a missing network_id only when the
+  // authenticated user has exactly one writable network. Multiple candidates
+  // are never guessed; interactive callers may choose, while non-interactive
+  // callers get an actionable fail-closed error below (#467).
+  let targetNetworkId: string | undefined = gc.network_id;
+  let targetNetworkName: string | undefined = gc.network_name;
+  if (opts.network !== undefined) {
+    if (opts.network === "true" || !String(opts.network).trim()) {
+      console.error(`[anet] ❌ --network requires a value: --network <id|name>`);
+      process.exit(1);
+    }
+    if (!gc.token || !gc.hub) {
+      console.error(`[anet] ❌ Not logged in. Run: anet login   (or: anet register)`);
+      process.exit(1);
+    }
+    let netsBody: any;
+    try {
+      const r = await fetch(`${gc.hub}/api/networks`, {
+        headers: { Authorization: `Bearer ${gc.token}` },
+      });
+      netsBody = await r.json().catch(() => null);
+      if (!r.ok || !Array.isArray(netsBody?.networks)) {
+        console.error(`[anet] ❌ Could not resolve --network "${opts.network}": HTTP ${r.status}${netsBody ? ` (${hubErrorText(netsBody)})` : ""}`);
+        process.exit(1);
+      }
+    } catch (e: any) {
+      console.error(`[anet] ❌ Could not reach hub to resolve --network "${opts.network}": ${errorText(e)}`);
+      process.exit(1);
+    }
+    const resolved = resolveExplicitCreateNetwork(netsBody.networks, opts.network);
+    if (!resolved.ok) {
+      console.error(`[anet] ❌ ${resolved.error}`);
+      process.exit(1);
+    }
+    targetNetworkId = resolved.network_id;
+    targetNetworkName = resolved.network_name ?? undefined;
+  } else if (gc.token && gc.hub) {
     try {
       const nets = await fetch(`${gc.hub}/api/networks`, {
         headers: { Authorization: `Bearer ${gc.token}` },
@@ -6990,6 +7300,8 @@ async function createCommand(idOverride?: string) {
           gc.network_id = chosen;
           gc.network_name = writable.find((n: any) => n.network_id === chosen)?.network_name;
           saveGlobal(gc);
+          targetNetworkId = gc.network_id;
+          targetNetworkName = gc.network_name;
         } catch {
           // inquirer not available, use current network
         }
@@ -6997,6 +7309,8 @@ async function createCommand(idOverride?: string) {
         gc.network_id = writable[0].network_id;
         gc.network_name = writable[0].network_name;
         saveGlobal(gc);
+        targetNetworkId = gc.network_id;
+        targetNetworkName = gc.network_name;
       }
     } catch {}
   }
@@ -7096,13 +7410,13 @@ async function createCommand(idOverride?: string) {
 
   // Request a network token (ntok_) for this node — agent-node REQUIRES ntok_ for SSE.
   // No silent fallback to utok_; that just defers the failure to runtime.
-  ensureLoginAndNetwork(gc);   // #1469 f1 —— 与交互向导共用同一道门；调用点位置未变
+  ensureLoginAndNetwork({ ...gc, network_id: targetNetworkId });   // #1469 f1 —— 与交互向导共用同一道门；调用点位置未变
   let nodeTokenRes: any;
   try {
     nodeTokenRes = await fetch(`${gc.hub}/api/auth/node-token`, {
       method: "POST",
       headers: { Authorization: `Bearer ${gc.token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ network_id: gc.network_id, node_name: id, node_id: profile.node_id }),
+      body: JSON.stringify({ network_id: targetNetworkId, node_name: id, node_id: profile.node_id }),
     }).then(r => r.json() as any);
   } catch (e: any) {
     if (isNetworkError(e)) {
@@ -7129,9 +7443,12 @@ async function createCommand(idOverride?: string) {
   saveCreatedNode(id, profile);
   writeOpencodePresetIfRequested(id, profile, opts);
   materializeRuntimeProviderOrExit(id, stagedProvider);
-  checkRuntimeDependency(normalizeRuntime(profile), "create");
+  checkRuntimeDependency(normalizeRuntime(profile), "create", {
+    opencodeGeneration: opencodeGenerationOfConfig(profile),
+    hasOpencodeSharedServer: Boolean(profile.opencodeSharedServerUrl),
+  });
 
-  const netLabel = gc.network_name || gc.network_id || "global";
+  const netLabel = targetNetworkName || targetNetworkId || "global";
   console.log(`\n[anet] Created node "${id}" (${normalizeRuntime(profile)}) in network "${netLabel}"`);
   // A headless codex-app-server node gets one line telling it how to become a
   // shared TUI. Hint only; nothing about the node changes.
@@ -7979,13 +8296,25 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     // gitignored) so a wizard-create-then-start in a fresh shell works
     // without the user having to manually export the secret first. Priority
     // is process.env (explicit shell) > dotenv file (see resolveProfileEnv).
+    // Strip any inherited launcher-to-child secret handshake vars and outer managed-child
+    // ownership markers before capturing baseAgentEnv so a polluted parent shell / tmux
+    // server / nested node NEVER leaks them into this child.
+    delete env.ANET_SCOPED_SECRETS_DELEGATED;
+    delete env.ANET_RESPAWN_GENERATION;
+    delete env.ANET_RESPAWN_MISSING_SECRETS;
+    delete env.ANET_RESPAWN_SCOPED_ERROR;
+    deleteAnetManagedChildEnvInPlace(env);
+    const baseAgentEnv: NodeJS.ProcessEnv = { ...env };
     const _dotenvSDK = runtime === "opencode-cli"
-      ? loadOpencodeNodeDotenv(nodeId)
-      : loadNodeDotenv(nodeId);
+      ? loadRawOpencodeNodeDotenv(nodeId)
+      : loadRawNodeDotenv(nodeId);
     if (Object.keys(_dotenvSDK).length > 0) {
       console.log(`[anet] loaded ${Object.keys(_dotenvSDK).length} key(s) from .anet/nodes/${nodeId}/.env`);
     }
-    Object.assign(env, resolveProfileEnv(profile.env as any, home, _dotenvSDK, readScopedNodeEnv(join(nodesDir(), nodeId))));
+    // X/Y fix + #5944: do NOT inject scoped secrets or secrets.env into childEnv;
+    // pass them only as _envRef fallback and delegate loading to agent-node so hot
+    // rotation/revocation, secrets.env, and exit-75 restarts are never shadowed by launcher childEnv.
+    Object.assign(env, resolveProfileEnv(profile.env as any, home, _dotenvSDK, loadLauncherScopedAndSecretsEnv(join(nodesDir(), nodeId))));
 
     // #448 — CODEX_HOME for codex runtimes comes from this node's own config/dir,
     // never from the launching env (a tmux server or daemon env can carry another
@@ -8001,7 +8330,13 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
       expectedCodexHome = applied.codexHome;
     }
 
-    if (runtime === "opencode-cli") {
+    if (runtime === "opencode-cli" && process.platform === "win32" && !opencodeLaunchIdentity) {
+      // #3812: a Windows node launches no `opencode`; whatever the profile or .env put here is not
+      // an identity this launcher vetted, so it is not passed on.
+      delete env.ANET_OPENCODE_BIN;
+      delete env.ANET_OPENCODE_VERSION;
+      delete env.ANET_OPENCODE_SAFE_BASE;
+    } else if (runtime === "opencode-cli") {
       if (!opencodeLaunchIdentity) {
         throw new Error("opencode launch identity missing after successful compatibility gate");
       }
@@ -8068,46 +8403,109 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     // dashboard can show the remote-restart button enabled. Bare-spawn
     // agent-nodes (running outside `anet node start`) inherit the unset
     // env and default to `false` per buildConfigSnapshot.
-    const childEnv = runtime === "opencode-cli"
-      ? {
-        ...hardenOpencodeAgentNodeEnv(env, launcherPath),
-        ANET_CONFIG_UPDATE_CAPABLE: "1",
+    const readProfileNodeId = (): string => {
+      try {
+        const rawCfg = JSON.parse(readFileSync(join(nodesDir(), nodeId, "config.json"), "utf-8"));
+        if (typeof rawCfg?.node_id === "string" && rawCfg.node_id.trim()) return rawCfg.node_id.trim();
+      } catch {}
+      return typeof (profile as any).node_id === "string" && (profile as any).node_id.trim()
+        ? (profile as any).node_id.trim()
+        : "";
+    };
+    const finalizeChildEnv = (srcEnv: NodeJS.ProcessEnv, boundNodeId: string): NodeJS.ProcessEnv => {
+      const built = runtime === "opencode-cli"
+        ? {
+          ...hardenOpencodeAgentNodeEnv(srcEnv, launcherPath),
+          ANET_CONFIG_UPDATE_CAPABLE: "1",
+        }
+        : runtime === "grok-build-cli"
+        ? buildGrokAgentNodeEnv(srcEnv)
+        : { ...srcEnv, ANET_CONFIG_UPDATE_CAPABLE: "1" };
+      if (runtime === "opencode-cli" && (profile as any).opencodeBorrowedV1 !== undefined) {
+        // Profile env must not replace the caller's one-shot launch nonce.
+        (built as NodeJS.ProcessEnv).ANET_BORROWED_V1_LAUNCH_ID = process.env.ANET_BORROWED_V1_LAUNCH_ID;
+        built.ANET_CONFIG_UPDATE_CAPABLE = "0";
       }
-      : runtime === "grok-build-cli"
-      ? buildGrokAgentNodeEnv(env)
-      : { ...env, ANET_CONFIG_UPDATE_CAPABLE: "1" };
-    if (runtime === "opencode-cli" && (profile as any).opencodeBorrowedV1 !== undefined) {
-      // Profile env must not replace the caller's one-shot launch nonce.
-      (childEnv as NodeJS.ProcessEnv).ANET_BORROWED_V1_LAUNCH_ID = process.env.ANET_BORROWED_V1_LAUNCH_ID;
-      childEnv.ANET_CONFIG_UPDATE_CAPABLE = "0";
-    }
-
-    // 2026-11-10 —— 让子进程如实知道「起它的是哪个 anet CLI」（见 launchedByCliVersionEnv）。
-    // 只写在这里（childEnv = 真实启动环境），不写进 AgentNodeLaunchPlan.probeEnv。
-    Object.assign(childEnv, launchedByCliVersionEnv());
-
-    // #1353 —— 把 daemon 的 anet 二进制 pin 传给子进程。
-    //
-    // 🔴 这是我 #1299 那次改动的一个错误假设的修正。当时我在 `prepareDaemonAnetBin()`
-    //    里往 `process.env` 上写这三个变量,注释还写着「daemon start/up 是
-    //    `prepareDaemonAnetBin(); await startCommand()`,同进程」—— **同进程是对的,
-    //    但 startCommand 会 spawn 一个 agent-node 子进程,而 childEnv 是从窄的
-    //    `env` 变量组的,不是 `process.env`。** 于是子进程一个都拿不到。
-    //
-    // 2026-08-28 真机实测(两台机器):`nohup anet daemon start <name>` 起来的
-    // daemon 进程环境里只有 `ANET_CONFIG_UPDATE_CAPABLE`,随后 create_node 一律
-    // 报 `anet_bin_unsafe_path: no ANET_BIN_ABS resolved`。
-    //
-    // 🔴 症状具有欺骗性:daemon 照常注册、在线、收 doorbell,hub 返回 ok:true + request_id,
-    //    失败只出现在 daemon 自己的日志里。我因此把一台残废的 daemon 报成「上线成功」。
-    //    「在线」和「能干活」是两件事。
-    //
-    // 只在 process.env 里确实有的时候才传 —— 它们只由 prepareDaemonAnetBin() 设置,
-    // 也就是只在 daemon 路径上存在,普通 `anet node start` 不受影响。
-    for (const k of ["ANET_BIN_ABS", "ANET_BIN_SHA256", "ANET_DAEMON_ALLOW_ENV_BIN", "ANET_DAEMON_ALLOW_NON_ROOT_BIN", "ANET_DAEMON_PATH_CONF"]) {
-      const v = process.env[k];
-      if (v !== undefined && (childEnv as any)[k] === undefined) (childEnv as any)[k] = v;
-    }
+      // Scrub any inherited handshake vars and outer managed-child markers before setting this node's bound delegation token.
+      delete built.ANET_SCOPED_SECRETS_DELEGATED;
+      delete built.ANET_RESPAWN_GENERATION;
+      delete built.ANET_RESPAWN_MISSING_SECRETS;
+      delete built.ANET_RESPAWN_SCOPED_ERROR;
+      deleteAnetManagedChildEnvInPlace(built);
+      // Bind delegation strictly to this node's Hub node_id (no node_id -> leave unset, fail-closed)
+      // so polluted tmux/parent env cannot trick an old CLI child into claiming delegation.
+      if (boundNodeId) {
+        built.ANET_SCOPED_SECRETS_DELEGATED = boundNodeId;
+      }
+      Object.assign(built, launchedByCliVersionEnv());
+      for (const k of ["ANET_BIN_ABS", "ANET_BIN_SHA256", "ANET_DAEMON_ALLOW_ENV_BIN", "ANET_DAEMON_ALLOW_NON_ROOT_BIN", "ANET_DAEMON_PATH_CONF"]) {
+        const v = process.env[k];
+        if (v !== undefined && (built as any)[k] === undefined) (built as any)[k] = v;
+      }
+      return built;
+    };
+    const rebuildAgentChildEnv = (): NodeJS.ProcessEnv => {
+      const fresh: NodeJS.ProcessEnv = { ...baseAgentEnv };
+      let freshProfileEnv: Record<string, any> | undefined = profile.env as any;
+      try {
+        const rawCfg = JSON.parse(readFileSync(join(nodesDir(), nodeId, "config.json"), "utf-8"));
+        if (rawCfg && typeof rawCfg.env === "object" && !Array.isArray(rawCfg.env)) freshProfileEnv = rawCfg.env;
+      } catch {}
+      let freshDotenv: Record<string, string> = {};
+      try {
+        freshDotenv = runtime === "opencode-cli"
+          ? loadRawOpencodeNodeDotenv(nodeId)
+          : loadRawNodeDotenv(nodeId);
+      } catch {}
+      let freshScoped: Record<string, string> = {};
+      let scopedReadError: string | null = null;
+      try {
+        freshScoped = loadLauncherScopedAndSecretsEnv(join(nodesDir(), nodeId), { allowUnsafeSecrets: true });
+      } catch (err: any) {
+        scopedReadError = typeof err?.code === "string" && err.code
+          ? err.code
+          : (typeof err?.message === "string" && err.message.trim() ? err.message.trim().slice(0, 120) : "scoped_secret_read_failed");
+        console.warn(`[anet] warning: failed to read scoped secrets on exit-75 respawn (${scopedReadError}); continuing without them`);
+      }
+      const missingRefs: string[] = [];
+      Object.assign(
+        fresh,
+        resolveProfileEnv(freshProfileEnv, home, freshDotenv, freshScoped, {
+          allowMissingEnvRefs: true,
+          missingRefsOut: missingRefs,
+        }),
+      );
+      if (runtime === "codex-app-server" || runtime === "codex-sdk") {
+        let rawNodeCfg: Record<string, unknown> = {};
+        try { rawNodeCfg = JSON.parse(readFileSync(join(nodesDir(), nodeId, "config.json"), "utf-8")); } catch {}
+        const applied = applyNodeCodexHome(fresh, resolveNodeCodexHome({ nodeDir: join(nodesDir(), nodeId), config: rawNodeCfg }));
+        expectedCodexHome = applied.codexHome;
+      }
+      if (runtime === "opencode-cli" && process.platform === "win32" && !opencodeLaunchIdentity) {
+        delete fresh.ANET_OPENCODE_BIN;
+        delete fresh.ANET_OPENCODE_VERSION;
+        delete fresh.ANET_OPENCODE_SAFE_BASE;
+      } else if (runtime === "opencode-cli" && opencodeLaunchIdentity) {
+        fresh.ANET_OPENCODE_BIN = opencodeLaunchIdentity.binary;
+        fresh.ANET_OPENCODE_VERSION = opencodeLaunchIdentity.version;
+        if (launcherOpencodeSafeBase === undefined) delete fresh.ANET_OPENCODE_SAFE_BASE;
+        else fresh.ANET_OPENCODE_SAFE_BASE = launcherOpencodeSafeBase;
+      }
+      if (runtime === "grok-build-cli") {
+        fresh.COMMHUB_TOKEN = "disabled-for-grok-cli-parent";
+        fresh.COMMHUB_AUTH_TOKEN = "disabled-for-grok-cli-parent";
+      }
+      const respawnNodeId = readProfileNodeId();
+      const built = finalizeChildEnv(fresh, respawnNodeId);
+      built.ANET_RESPAWN_GENERATION = respawnNodeId ? `${respawnNodeId}:${spawnAttempt}` : String(spawnAttempt);
+      if (missingRefs.length > 0) built.ANET_RESPAWN_MISSING_SECRETS = missingRefs.join(",");
+      else delete built.ANET_RESPAWN_MISSING_SECRETS;
+      if (scopedReadError) built.ANET_RESPAWN_SCOPED_ERROR = scopedReadError;
+      else delete built.ANET_RESPAWN_SCOPED_ERROR;
+      return built;
+    };
+    const childEnv = finalizeChildEnv(env, readProfileNodeId());
+    let spawnAttempt = 0;
     const pidFile = join(nodesDir(), nodeId, ".pid");
 
     // Sentinel code agent-node uses to request re-spawn. Must stay in
@@ -8176,8 +8574,11 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
         // Stable timer — child survives 30s → reset backoff to base.
         // Mirrors the connectFeishu supervisor pattern from PR #263.
         const stableTimer = setTimeout(() => ctrl.markStable(), 30_000);
+        // Rebuild env fresh on every exit-75 respawn so revoked/rotated secrets never linger in childEnv.
+        const runChildEnv = spawnAttempt === 0 ? childEnv : rebuildAgentChildEnv();
+        spawnAttempt += 1;
         const child = await spawnOwnedNodeChild(nodeId, launchGeneration, () => spawn(runCommand, runCommandArgs, {
-          env: childEnv,
+          env: runChildEnv,
           stdio: "inherit",
           shell: standaloneNow() || runCommand === process.execPath || runtime === "opencode-cli" ? false : process.platform === "win32",
         }));
@@ -8274,14 +8675,18 @@ async function launchAgent(id: string, forceNewSession = false, hubOverride?: st
     // COMMHUB_NODE_ID when we don't have a canonical value; prevents the
     // node-server.js stdio child from inheriting A's node_id when starting B.
     if (!profile.node_id) delete (env as Record<string, unknown>).COMMHUB_NODE_ID;
+    // Strip inherited outer managed-child markers so a claude-code-cli node started from inside
+    // another node never carries the outer node's crash-reclamation identity.
+    deleteAnetManagedChildEnvInPlace(env);
     // #125 fix (preview.3) — same envRef resolution as the agent-node spawn
     // path above, just for the claude-code-cli runtime branch.
     // #193 envRef Option A — also self-source the per-node .env.
-    const _dotenvCC = loadNodeDotenv(nodeId);
+    const _dotenvCC = loadRawNodeDotenv(nodeId);
     if (Object.keys(_dotenvCC).length > 0) {
       console.log(`[anet] loaded ${Object.keys(_dotenvCC).length} key(s) from .anet/nodes/${nodeId}/.env`);
     }
-    Object.assign(env, resolveProfileEnv(profile.env as any, home, _dotenvCC, readScopedNodeEnv(join(nodesDir(), nodeId))));
+    // Direct claude-code-cli has no agent-node wrapper, so keep scoped secret injection enabled here.
+    Object.assign(env, resolveProfileEnv(profile.env as any, home, _dotenvCC, readScopedNodeEnv(join(nodesDir(), nodeId)), { includeScopedInEnv: true }));
     // Fix 1 (#146 / RFC-018) — pin the commhub MCP server's resume_id to a
     // stable per-node value (node-server.ts:75 otherwise falls through to
     // randomUUID() at every start, orphaning the old session row on any
@@ -8529,7 +8934,18 @@ async function withLifecycleLock<T>(nodeId: string, fn: () => T | Promise<T>, op
       const birth = processBirth(process.pid);
       if (!birth) { rmSync(claim, { recursive: true, force: true }); throw new Error("NODE_LIFECYCLE_BIRTH_UNAVAILABLE"); }
       atomicWritePrivateJson(join(claim, "owner.json"), { schema: 1, pid: process.pid, birth, operation, ...(generation ? { generation } : {}) });
-      symlinkSync(claim, lock, "dir");
+      // The lock must appear with its receipt already inside, atomically, and must not replace an
+      // existing one. POSIX: a symlink to the prepared directory. Windows: move the prepared directory
+      // into place instead — links are not available everywhere there (measured: exFAT data drives
+      // refuse both directory symlinks and junctions with EISDIR, and `anet node start` died here),
+      // while a directory rename onto an existing name is refused on NTFS (EPERM) and exFAT (EEXIST).
+      if (process.platform === "win32") {
+        try { renameSync(claim, lock); }
+        catch (moveError: any) {
+          if (!existsSync(lock)) throw moveError;
+          throw Object.assign(new Error(`lifecycle lock is held: ${lock}`), { code: "EEXIST" });
+        }
+      } else symlinkSync(claim, lock, "dir");
       break;
     }
     catch (e: any) {
@@ -9047,12 +9463,15 @@ async function startCommand() {
   // already use. Resolve first so the profile can answer the question too.
   const copresenceFlagPassed = opts.copresence === "true";
   const resolvedForCopresence = resolveNodeRef(id);
-  if (process.platform === "win32" && resolvedForCopresence && (
-    !windowsRuntimeSupported(resolvedForCopresence.profile.runtime || "claude-agent-sdk") ||
-    opts.tmux === "true" || opts["accept-dev-channels"] === "true" || copresenceFlagPassed ||
-    resolvedForCopresence.profile.codexCopresence === true || resolvedForCopresence.profile.grokCopresence === true
-  )) {
-    throw new Error("Native Windows supports claude-agent-sdk by default; terminal, tmux and co-presence runtimes are unavailable. ACP stdio runtimes (antigravity-acp) can be enabled for evaluation with ANET_ALLOW_ACP_WINDOWS=1 (Windows-native first-reply + stop not yet verified).");
+  // #3812: an OpenCode V2 node that connects to a shared Server is the one co-presence shape that
+  // needs neither a terminal nor tmux; `--copresence` is how such a node is normally started.
+  const windowsOpencodeShared = process.platform === "win32" && windowsOpencodeSharedNode(resolvedForCopresence?.profile);
+  if (process.platform === "win32" && resolvedForCopresence) {
+    const refusal = windowsStartRefusal({
+      profile: resolvedForCopresence.profile as any,
+      copresenceFlag: copresenceFlagPassed, tmuxFlag: opts.tmux === "true", devChannelsFlag: opts["accept-dev-channels"] === "true",
+    });
+    if (refusal) throw new Error(refusal);
   }
   // #1353: pin before ANY spawn below (incl. the source-resume branch), since children copy process.env at spawn.
   if (resolvedForCopresence) pinDaemonAnetBinForNodeStart(id, (resolvedForCopresence.profile as any)?.role);
@@ -9079,23 +9498,54 @@ async function startCommand() {
     if (p.flags?.opencodeUnsafeTools !== true) throw Error("source_resume_existing_policy_opt_in_required");
     const checked = sharedTest ? (() => {
       const binary = "/tmp/opencode/anet-4099-test-only-29040e2/cli/cli-linux-x64/bin/opencode";
-      if (process.platform !== "linux" || realpathSync(binary) !== binary
-        || createHash("sha256").update(readFileSync(binary)).digest("hex") !== "1cf5fcccf345438316db82d4c63c5df5f5010cc94a8465e1a119f9639c53c786"
-        || !/^(?:opencode v)?2\.0\.22-anet-test\.29040e2$/.test(execFileSync(binary, ["--version"], { encoding: "utf8", timeout: 5000 }).trim())) throw Error("source_resume_cli_version_refused");
+      // Each check names itself when it fails: this path refused silently and test638 in Docker
+      // only ever saw unknown_rotation_required (#3862 logged the other branch, not this one).
+      const why = (() => {
+        try {
+          if (process.platform !== "linux") return `platform ${process.platform} (test binary is linux-only)`;
+          const real = realpathSync(binary);
+          if (real !== binary) return `${binary} resolves to ${real}`;
+          const sha = createHash("sha256").update(readFileSync(binary)).digest("hex");
+          if (sha !== "1cf5fcccf345438316db82d4c63c5df5f5010cc94a8465e1a119f9639c53c786") return `sha256 ${sha.slice(0, 12)}… does not match the pinned test build`;
+          const out = execFileSync(binary, ["--version"], { encoding: "utf8", timeout: 5000 }).trim();
+          if (!/^(?:opencode v)?2\.0\.22-anet-test\.29040e2$/.test(out)) return `--version printed ${JSON.stringify(out.slice(0, 80))}`;
+          return null;
+        } catch (e: any) { return `${binary}: ${String(e?.code ?? e?.message ?? e).slice(0, 120)}`; }
+      })();
+      if (why) {
+        console.error(`[source-resume] OpenCode test binary refused: ${why}`);
+        throw Error("source_resume_cli_version_refused");
+      }
       return { ok: true, binary, version: "2.0.22-anet-test.29040e2" };
     })() : checkOpencodeGenerationBinary("v2");
-    if (!checked.ok || checked.version !== p.sourceDelivery.expected_version) throw Error("source_resume_cli_version_refused");
+    if (!checked.ok || checked.version !== p.sourceDelivery.expected_version) {
+      // Say why before refusing: the delivery worker only reports unknown_rotation_required,
+      // so without this line an operator (or test638 in Docker) cannot tell which OpenCode
+      // check failed. The hint names a path and an install command, never a credential.
+      console.error(`[source-resume] OpenCode binary refused: ${"hint" in checked
+        ? checked.hint
+        : `version ${checked.version} ≠ expected ${p.sourceDelivery.expected_version}`}`);
+      throw Error("source_resume_cli_version_refused");
+    }
     opencodeLaunchIdentity = { binary: checked.binary, version: checked.version };
     const plan = resolveOpencodeAgentNodeLaunchPlan();
     const sourceHelp = execFileSync(plan.command, [...plan.argsPrefix, "--help"], {
       env: plan.probeEnv, timeout: 5000, maxBuffer: 131072, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
     });
     if (!sourceHelp.includes("ANET_CAPABILITY_SOURCE_RESUME_V1")) throw Error("source_resume_runtime_capability_required");
-    const env = { ...hardenOpencodeAgentNodeEnv(process.env, process.env.PATH),
+    const env: NodeJS.ProcessEnv = { ...hardenOpencodeAgentNodeEnv(process.env, process.env.PATH),
       ANET_OPENCODE_BIN: opencodeLaunchIdentity.binary, ANET_OPENCODE_VERSION: checked.version,
       ANET_OPENCODE_MODE: "copresence", ANET_CONFIG_UPDATE_CAPABLE: "0",
       ...launchedByCliVersionEnv(), // 2026-11-10 —— 这条私有 route 也是 CLI 起 agent-node
       ANET_SOURCE_RESUME_NONCE: nonce, ANET_SOURCE_RESUME_CONFIG: configPath };
+    delete env.ANET_SCOPED_SECRETS_DELEGATED;
+    delete env.ANET_RESPAWN_GENERATION;
+    delete env.ANET_RESPAWN_MISSING_SECRETS;
+    delete env.ANET_RESPAWN_SCOPED_ERROR;
+    deleteAnetManagedChildEnvInPlace(env);
+    if (typeof p.node_id === "string" && p.node_id.trim()) {
+      env.ANET_SCOPED_SECRETS_DELEGATED = p.node_id.trim();
+    }
     const child = spawn(plan.command, [...plan.argsPrefix, "--config", configPath,
       "--alias", p.alias, "--runtime", "opencode-cli", "--session", p.sessionId],
       { cwd: process.cwd(), env, stdio: "inherit", shell: false });
@@ -9140,6 +9590,19 @@ async function startCommand() {
   //    false for every grok node — so `anet node start <grok> --copresence`
   //    fell through to the codex orchestration and died on "requires
   //    runtime=codex-app-server". Each lane answers for itself.
+  if (windowsOpencodeShared && resolvedForCopresence && process.env.ANET_COPRESENCE_BRIDGE !== "1") {
+    // #3812 — no tmux on Windows and no terminal to keep open: this process becomes the bridge
+    // itself and runs in the foreground, like every other node on Windows. Keeping it running in
+    // the background is the launcher's job (a scheduled task), not this command's. Marking this
+    // process as the bridge also keeps it out of the tmux orchestration below.
+    const refusal = opencodeStartGenerationRefusal(resolvedForCopresence.profile, {
+      copresence: true, configFile: join(nodesDir(), resolvedForCopresence.id, "config.json"),
+    });
+    if (refusal) { console.error(`[anet] ❌ ${refusal}`); process.exit(1); }
+    assertSharedOpencodeServerProfile(resolvedForCopresence.profile);
+    process.env.ANET_OPENCODE_MODE = "copresence";
+    process.env.ANET_COPRESENCE_BRIDGE = "1";
+  }
   if (process.env.ANET_COPRESENCE_BRIDGE !== "1" && resolvedForCopresence
     && (codexCopresenceRequested(copresenceFlagPassed, resolvedForCopresence.profile as any)
       || grokCopresenceRequested(copresenceFlagPassed, resolvedForCopresence.profile as any)
@@ -9149,7 +9612,7 @@ async function startCommand() {
       `start copresence node ${JSON.stringify(id)}`,
     );
     if (copresenceRuntime === "opencode-cli") {
-      await startOpencodeCopresenceOrchestration(id, opts.hub);
+      await startOpencodeCopresenceOrchestration(id, opts.hub, forceNewSession);
       return;
     }
     if (copresenceRuntime === "grok-build-cli") {
@@ -9206,7 +9669,8 @@ async function startCommand() {
       forkOnResumeFailure: opts["fork-on-resume-failure"] === "true",
       forkRecoveryRequestId,
       yes: opts.yes === "true",
-      configEnv: resolveProfileEnv(prof.env as any, homedir(), loadNodeDotenv(resolvedForCopresence.id), readScopedNodeEnv(join(nodesDir(), resolvedForCopresence.id))),
+      // Do NOT bake vault-grants into external codex app-server / TUI staging env; let agent-node bridge read vault-grants itself.
+      configEnv: resolveProfileEnv(prof.env as any, homedir(), loadRawNodeDotenv(resolvedForCopresence.id), readScopedNodeEnv(join(nodesDir(), resolvedForCopresence.id), { excludeVaultGrants: true }), { includeScopedInEnv: true }),
     });
     return;
   }
@@ -10533,7 +10997,8 @@ async function lsCommand() {
       // Match with CommHub
       const ns: any = networkSessions.find((n: any) => n.alias === displayName || n.node_id === p?.node_id);
       const serverStatus = ns ? ns.status : (localAlive ? "starting" : "offline");
-      const sseConnected = !sseDetail.ok ? "?" : (sseDetail.sessions[displayName] ? "●" : "○");
+      const sseNetId = ns?.network_id || (p as any)?.network_id || gc.network_id;
+      const sseConnected = !sseDetail.ok ? "?" : (isAliasSseConnected(sseDetail.sessions, displayName, sseNetId) ? "●" : "○");
 
       const statusIcon = serverStatus === "idle" ? "idle" :
                          serverStatus === "working" ? "working" :
@@ -10601,7 +11066,7 @@ async function lsCommand() {
         if (match) {
           const alias = match[1].trim();
           const ns: any = networkSessions.find((n: any) => n.alias === alias);
-          const sse = !sseDetail.ok ? "?" : (sseDetail.sessions[alias] ? "●" : "○");
+          const sse = !sseDetail.ok ? "?" : (isAliasSseConnected(sseDetail.sessions, alias, ns?.network_id || gc.network_id) ? "●" : "○");
           network = ns ? `${alias} ${ns.status} ${sse}` : `${alias} (not registered)`;
         }
       }
@@ -11011,7 +11476,7 @@ async function serverCommand() {
         console.log(`  ${formatHubVersionBanner(hubVersion)}`);
         for (const w of hubVersion.warnings) console.error(`\n  ⚠️  ${w}\n`);
         console.log(`  Starting embedded CommHub Server on port ${port} (bind ${host})...`);
-        child = spawn(process.execPath, decided.args, { env, stdio: "inherit" });
+        child = spawn(process.execPath, decided.args, { env: stripAnetManagedChildEnv(env), stdio: "inherit" });
       } else {
       const hubVersionResolved = resolveHubServerVersion({
         explicit: versionFlag || null,
@@ -11488,9 +11953,10 @@ async function serverCommand() {
     // take 30-60s on cold caches. Users mistook the silence for a hang and
     // killed the spawn. Surface the expectation up-front.
     console.log(`[anet] note: first launch compiles Next.js routes — expect 30-60s before http://${dashHost}:${dashPort} responds.`);
+    const dashEnv = stripAnetManagedChildEnv(env);
     const dashChild = globalOptIn
-      ? spawn(globalBinary!, [], { env, stdio: "inherit" })
-      : spawnLauncher("npx", ["-y", `@sleep2agi/agent-network-dashboard@${tag}`], { env, stdio: "inherit" });
+      ? spawn(globalBinary!, [], { env: dashEnv, stdio: "inherit" })
+      : spawnLauncher("npx", ["-y", `@sleep2agi/agent-network-dashboard@${tag}`], { env: dashEnv, stdio: "inherit" });
     dashChild.on("error", () => {
       if (globalOptIn) console.error(`[anet] Failed to start explicit global Dashboard: ${globalBinary}`);
       else {
@@ -13737,13 +14203,17 @@ async function stopResolvedNode(resolved: { id: string; profile: Profile }, stop
   // when every process eventually disappears. Give the frozen agent identity
   // a bounded graceful shutdown before touching its terminal or descendants.
   // Never widen marker-authorized teardown or signal an unverified pidfile.
+  // A graceful exit here takes the bridge and TUI tmux sessions down with it and the
+  // agent clears its own pidfile, so none of the checks below see anything left to
+  // stop. Remember it, or a successful stop is reported as "not running locally".
+  let opencodeAgentSignalled = false;
   if (allowLegacyTmuxNameSweep && process.platform === "linux"
       && resolved.profile.runtime === "opencode-cli" && resolved.profile.opencodeMode === "copresence") {
     const agents = stopProcesses.filter(identity => identity.role === "agent");
     for (const identity of agents) {
       const current = processIdentitySnapshot(identity.pid);
       if (current.kind === "live" && current.birth === identity.birth) {
-        try { process.kill(identity.pid, "SIGTERM"); } catch { /* reaper audits below */ }
+        try { process.kill(identity.pid, "SIGTERM"); opencodeAgentSignalled = true; } catch { /* reaper audits below */ }
       }
     }
     const drainDeadline = Date.now() + 10_000;
@@ -13918,7 +14388,7 @@ async function stopResolvedNode(resolved: { id: string; profile: Profile }, stop
     if (owner.state === "stopped") return;
     writeLifecycleOwner(resolved.id, { ...(owner || { schema: 1 }), schema: 1, state: "stopped", stopInvokedAt });
   }, "stop-complete", stopGeneration);
-  const killed = stopResult.status === "stopped";
+  const killed = stopResult.status === "stopped" || opencodeAgentSignalled;
   // Always notify server — even if PID file missing, server may have stale session
   await notifyServerOffline(resolved.profile, resolved.id);
   if (killed || tmuxKilled) {
@@ -17575,7 +18045,7 @@ async function demoDebateCommand() {
       // #473: tristate — never GUESS from the aggregate count that these
       // specific aliases are up. "unknown" (non-admin/unreachable) → say
       // so and proceed, don't claim connected and don't burn the full 60s.
-      const state = await sseAllConnected(hub, DEBATE_ROLES.map(r => roleAliases[r]));
+      const state = await sseAllConnected(hub, DEBATE_ROLES.map(r => roleAliases[r]), networkId || gc.network_id);
       if (state === "yes") { console.log(`        ✓ 6 agent 全部 SSE connected`); break; }
       if (state === "unknown") { console.log(`        ⚠ 无法确认 6 个 agent 的 SSE 连接状态（需 admin 权限查看明细），继续执行`); break; }
     } catch {}
@@ -17957,7 +18427,7 @@ async function demoSocialMediaCommand() {
   for (let i = 0; i < 30; i++) {
     await new Promise(r => setTimeout(r, 2000));
     try {
-      const state = await sseAllConnected(hub, SOCIAL_ROLES.map(r => roleAliases[r]));
+      const state = await sseAllConnected(hub, SOCIAL_ROLES.map(r => roleAliases[r]), networkId || gc.network_id);
       if (state === "yes") { console.log(`        ✓ 4 agent 全部 SSE connected`); break; }
       if (state === "unknown") { console.log(`        ⚠ 无法确认 4 个 agent 的 SSE 连接状态（需 admin 权限查看明细），继续执行`); break; }
     } catch {}
@@ -18495,7 +18965,7 @@ async function demoPrReviewCommand() {
   for (let i = 0; i < 30; i++) {
     await new Promise(r => setTimeout(r, 2000));
     try {
-      const state = await sseAllConnected(hub, PR_REVIEW_ROLES.map(r => roleAliases[r]));
+      const state = await sseAllConnected(hub, PR_REVIEW_ROLES.map(r => roleAliases[r]), networkId || gc.network_id);
       if (state === "yes") { console.log(`        ✓ 4 agent 全部 SSE connected`); break; }
       if (state === "unknown") { console.log(`        ⚠ 无法确认 4 个 agent 的 SSE 连接状态（需 admin 权限查看明细），继续执行`); break; }
     } catch {}

@@ -54,12 +54,12 @@ features:
   <div class="desktop-download-copy">
     <span class="eyebrow">DESKTOP AND MOBILE</span>
     <h2 id="desktop-download-title">下载后，直接开始协作</h2>
-    <p>安装包在下载页上，对应当前已发布的版本。Mac 与 Windows 使用同一套 Hub、账号和会话。</p>
+    <p>安装包在下载页上，对应当前已发布的版本。查看<a href="/changelog">客户端更新说明</a>。Mac 与 Windows 使用同一套 Hub、账号和会话。</p>
     <div class="download-note">Mac 目前是 Apple 芯片；Windows 是 64 位 Windows 10/11。iOS 只走 TestFlight，公开链接还没开。</div>
   </div>
   <div class="download-grid">
     <a class="download-card download-card-primary" href="/download#macos"><span class="download-platform">电脑</span><strong>macOS / Windows / Linux</strong><small>打开下载页上的最新安装包</small></a>
-    <a class="download-card" href="/download#android"><span class="download-platform">手机</span><strong>Android / iOS</strong><small>Android 安装包；iOS 走 TestFlight</small></a>
+    <a class="download-card" href="/download#android"><span class="download-platform">手机</span><strong>Android / 鸿蒙 / iOS</strong><small>Android 安装包；鸿蒙即将开放；iOS 走 TestFlight</small></a>
   </div>
 </section>
 

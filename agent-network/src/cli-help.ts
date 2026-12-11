@@ -70,6 +70,8 @@ Options:
                          pi-cli | antigravity-acp
                          (aliases: grok = grok-build-acp, pi = pi-cli, antigravity/agy = antigravity-acp)
   --model <id>           Model for the runtime
+  --network <id|name>    Target network (id, unique id prefix, or exact name); skips
+                         the interactive network picker for scripts/multi-network accounts
   --tools <list>         Extra tools to enable (e.g. WebSearch)
   --copresence           Shared human + agent TUI (codex-app-server / opencode-cli / grok)
   --pi-unsafe-tools      pi-cli only: enable bash/edit/write. Default is the pi safe
@@ -371,17 +373,29 @@ Use instead:
   anet register
   anet login
   anet node create <name>`,
-  "skill": `Usage: anet skill list [--verbose]
-       anet skill show <slug>
+  "skill": `Usage: anet skill list [--json] [--public] [--verbose]
+       anet skill show <slug> [--verbose]
+       anet skill install <slug> [--version <v>] [--runtime <rt>] [--json]
+       anet skill uninstall <slug> [--runtime <rt>] [--json]
+       anet skill submit <path/to/SKILL.md> [--slug <slug>] [--name <name>] [--version <v>] [--json]
 
-Browse public SkillHub skills.`,
-  "skill list": `Usage: anet skill list [--verbose]
+Browse, install, uninstall, and submit SkillHub skills.`,
+  "skill list": `Usage: anet skill list [--json] [--public] [--network <id|name>] [--query <q>] [--verbose]
        anet skill ls
 
-List public SkillHub skills.`,
-  "skill show": `Usage: anet skill show <slug>
+List Hub network skills (or public SkillHub catalog when not logged in or with --public).`,
+  "skill show": `Usage: anet skill show <slug> [--verbose]
 
-Print a skill's SKILL.md (sha256 verified).`,
+Print a public skill's SKILL.md (sha256 verified).`,
+  "skill install": `Usage: anet skill install <slug> [--version <v>] [--runtime <rt>] [--network <id|name>] [--json]
+
+Verify sha256, atomically install a Hub skill into ~/.anet/skills/<slug>, and hot-link into local runtimes.`,
+  "skill uninstall": `Usage: anet skill uninstall <slug> [--runtime <rt>] [--json]
+
+Safely remove a Hub-managed skill from ~/.anet/skills/<slug> and clean its runtime links (never touches user skills).`,
+  "skill submit": `Usage: anet skill submit <path/to/SKILL.md> [--slug <slug>] [--name <name>] [--version <v>] [--description <desc>] [--network <id|name>] [--json]
+
+Submit a local SKILL.md (auto-parsing YAML frontmatter) to the Hub SkillHub.`,
   "demo": `Usage: anet demo [ls]
        anet demo <debate|socialmedia|pr-review|sci-team> [options]
 

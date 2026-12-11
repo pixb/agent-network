@@ -42,6 +42,7 @@
 //    half-open during a quiet period still gets reaped — not waiting
 //    for the next inbox push.
 
+import { timedJob } from "./route-timing.js";
 import { eventBus, type RenameCommittedEvent } from "./event_bus";
 
 // ─────────────────────────────────────────────────────────────────────
@@ -304,13 +305,13 @@ function sweepLiveness(): void {
 let livenessSweepTimer: ReturnType<typeof setInterval> | null = null;
 function ensureLivenessSweep(): void {
   if (livenessSweepTimer) return;
-  livenessSweepTimer = setInterval(() => {
+  livenessSweepTimer = setInterval(timedJob("sse-liveness-sweep", () => {
     try {
       sweepLiveness();
     } catch (e: any) {
       console.log(`[${ts()}] SSE sweep failed: ${e?.message || e}`);
     }
-  }, LIVENESS_SWEEP_MS);
+  }), LIVENESS_SWEEP_MS);
   // Don't keep the event loop alive just for the sweep.
   (livenessSweepTimer as any)?.unref?.();
 }
@@ -481,10 +482,13 @@ function createStreamForKey(
       if (client.node) enforceSingleNodeSubscriber(key, client);
 
       // Send initial connected frame through the backpressure guard so
-      // even the first byte respects the contract.
+      // even the first byte respects the contract. Advertise KEEPALIVE_MS
+      // (#5986) so clients can adapt their read-idle watchdog when a
+      // self-hosted Hub overrides ANET_SSE_KEEPALIVE_MS.
+      const connectedPayload = { ...initialEvent, keepalive_ms: KEEPALIVE_MS };
       tryEnqueueBytes(
         client,
-        encoder.encode(`data: ${JSON.stringify(initialEvent)}\n\n`),
+        encoder.encode(`data: ${JSON.stringify(connectedPayload)}\n\n`),
         { critical: true },
       );
 
@@ -622,6 +626,55 @@ export function pushEvent(sessionName: string, event: Record<string, unknown>, n
   }
 
   if (needPrune) pruneClosed(key);
+}
+
+/** #5990 — 推轻量门铃事件给某网络里所有在线节点会话 SSE 连接（排除 observer/user 通道）。
+ *  一次 UTF-8 编码共用所有连接（同 #2363），返回实际触达的会话数。 */
+export function pushEventToNetworkSessions(
+  networkId: string | null | undefined,
+  event: Record<string, unknown>,
+): number {
+  if (!networkId) return 0;
+  const prefix = `${networkId}:`;
+  const data = `data: ${JSON.stringify({ ...event, network_id: networkId })}\n\n`;
+  const bytes = SHARED_ENCODER.encode(data);
+  let deliveredSessions = 0;
+  const keysToPrune: string[] = [];
+
+  for (const [key, arr] of clients) {
+    if (!key.startsWith(prefix)) continue;
+    let sessionDelivered = false;
+    let needPrune = false;
+    for (const c of arr) {
+      if (c.closed) {
+        needPrune = true;
+        continue;
+      }
+      const result = tryEnqueueBytes(c, bytes);
+      if (result === "dead") {
+        needPrune = true;
+      } else if (result === "ok") {
+        sessionDelivered = true;
+      }
+    }
+    if (sessionDelivered) deliveredSessions++;
+    if (needPrune) keysToPrune.push(key);
+  }
+
+  for (const key of keysToPrune) pruneClosed(key);
+  return deliveredSessions;
+}
+
+/** #5990 — 统计某网络当前在线的节点会话数（至少有一条未关闭 SSE 连接的会话键，排除 observer/user 通道）。 */
+export function countNetworkSessionSubscribers(networkId: string | null | undefined): number {
+  if (!networkId) return 0;
+  const prefix = `${networkId}:`;
+  let count = 0;
+  for (const [key, arr] of clients) {
+    if (!key.startsWith(prefix)) continue;
+    if (arr.some((c) => !c.closed)) count++;
+  }
+  return count;
 }
 
 /** #461 — 推送网络级摘要事件给该网络的所有观察者连接。

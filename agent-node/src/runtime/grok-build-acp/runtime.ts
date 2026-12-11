@@ -1,4 +1,15 @@
-import { GrokAcpClient } from "./client";
+import { setActiveAcpTurn, clearActiveAcpTurn, cancelActiveAcpTurn, type ActiveAcpTurn } from "../acp-runner/active-turn";
+import { attachAcpUserReplyText } from "../acp-runner/user-error";
+import { acpPromptStopReason } from "../user-stopped-turn";
+import { GrokAcpClient, grokAgentStdioArgs } from "./client";
+import {
+  AcpWarmSessionClosedError,
+  computeAcpWarmContextKey,
+  stripVolatileAcpWarmEnv,
+  VOLATILE_ACP_WARM_ENV_KEYS,
+  type AcpWarmMissReason,
+  type AcpWarmSessionManager,
+} from "./warm-session";
 import { newGrokTurnState, reduceGrokAcpNotification } from "./events";
 import type { GrokAcpNotification, GrokTurnState } from "./events";
 import {
@@ -75,6 +86,12 @@ export interface GrokAcpTurnOptions {
   binary?: string;
   /** ACP 子进程的 argv（默认 `grok agent stdio`）；agy 传 ["acp"]。 */
   argv?: string[];
+  /** Node state dir for registering owned per-turn ACP child PID (SIGKILL orphan reclamation). */
+  nodeDir?: string;
+  /** Explicit `ANET_MANAGED_*` ownership markers for the spawned ACP child process. */
+  managedChildEnv?: Record<string, string>;
+  /** Optional warning sink for managed-child persistence diagnostics. */
+  warn?: (msg: string) => void;
   /**
    * 运行时标签，只用于错误文案（`grok` / `antigravity`）。默认 `grok`；
    * agy 这条链必须传 `antigravity`，否则报错会把人指向 `~/.grok/sessions/`
@@ -134,9 +151,19 @@ export interface GrokAcpTurnOptions {
   mcpServers?: AcpMcpServerEntry[];
   onSession?: (sessionId: string) => void | Promise<void>;
   onEvent?: (event: GrokAcpNotification, state: GrokTurnState) => void;
+  /** #5995 — 启动/握手各阶段回调，消除 ACP 启动黑盒。 */
+  onPhase?: (phase: "spawning" | "connecting" | "loading_session" | "setting_model" | "prompting") => void;
+  /** #5995 — 仅在 session/prompt 期间且非历史回放的 session/update 原始 update 对象。 */
+  onLiveUpdate?: (update: Record<string, unknown>) => void;
+  /** #5995 — 当用户发起 stop 时返回 true，阻止容量重试循环继续休眠重试。 */
+  shouldSuppressRetry?: () => boolean;
   /** Exact session/prompt request entered the ACP client. */
   onSubmitted?: () => void;
-  /** Exact session/prompt response completed. Session-wide notifications alone are insufficient. */
+  /**
+   * #6007 — Triggered idempotently once the runtime enters active execution for
+   * this prompt (first live non-replay `session/update` thought/tool/message chunk,
+   * with fallback when `session/prompt` completes).
+   */
   onConsumed?: () => void;
   /** Board #656. Non-terminal progress while the same session and model are retried. */
   onCapacityRetry?: (attempt: number) => void | Promise<void>;
@@ -149,6 +176,14 @@ export interface GrokAcpTurnOptions {
    * `anet logs <alias>` instead of being silently dropped.
    */
   onStderr?: (chunk: string) => void;
+  /**
+   * #6005 — Optional persistent warm ACP session manager.
+   * When omitted (Grok default), each turn spawns and closes its own child process.
+   * When provided (e.g. Antigravity `agy acp`), a healthy warm child matching
+   * `(cwd, model, sessionId, mcpServers, env)` skips spawn/handshake/session-load
+   * and goes straight to `session/prompt`.
+   */
+  warmSession?: AcpWarmSessionManager;
 }
 
 export interface GrokAcpTurnResult {
@@ -157,6 +192,11 @@ export interface GrokAcpTurnResult {
   stopReason?: string;
   promptResponse: unknown;
   state: GrokTurnState;
+  /**
+   * 2026-11-23 —— 握手阶段（session/load 回放）收到的助手文本（agent_message_chunk 拼接）。
+   * antigravity 用它给「历史回复」做种子：进程重启后也能识别回放（见 antigravity-acp/runtime.ts）。
+   */
+  handshakeReplayText?: string;
   /** #1958 — model id the session actually ran with, when the agent told us. */
   effectiveModel?: string;
   /**
@@ -169,6 +209,10 @@ export interface GrokAcpTurnResult {
    *   default  — no model configured; the id is whatever the agent reported (or unknown).
    */
   modelSource: GrokModelSource;
+  /** #6005 — True when this turn reused an already-warm ACP child process and session. */
+  reusedWarmSession?: boolean;
+  /** #6005 — Structured warm-session miss reason when `warmSession` was enabled and fell back to cold start. */
+  warmMissReason?: AcpWarmMissReason;
 }
 
 export type GrokModelSource = "readback" | "set_model" | "argv" | "default";
@@ -262,7 +306,74 @@ export function buildAcpInitParams(opts: {
   };
 }
 
+class WarmTurnFallbackError extends Error {
+  constructor(readonly causeMessage: string) {
+    super(causeMessage);
+    this.name = "WarmTurnFallbackError";
+  }
+}
+
+/**
+ * Redact potential secrets/tokens/URLs/local paths and clamp length before
+ * emitting a warm-fallback diagnostic cause to `onStderr`.
+ */
+export function sanitizeWarmFallbackCause(error: unknown, maxLen = 160): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "unknown error");
+  const redacted = raw
+    .replace(/\r?\n/g, " ")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:ntok|utok|ghp|gho|ghu|ghs|github_pat|xai|sk)_[A-Za-z0-9_-]{6,}\b/gi, "[REDACTED_TOKEN]")
+    .replace(/\b(token|secret|password|passwd|api[_-]?key|authorization)\s*[:=]\s*([^\s,;]+)/gi, "$1=[REDACTED]")
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, "[REDACTED_URL]")
+    .replace(/(?:[A-Za-z]:\\|\/(?:home|Users|private|var|tmp|etc|opt)\/)[^\s"'<>:,)]+/g, "[REDACTED_PATH]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!redacted) return "unknown error";
+  return redacted.length > maxLen ? `${redacted.slice(0, maxLen - 3)}...` : redacted;
+}
+
+function isNonRetryableWarmPromptError(error: unknown): boolean {
+  if (error instanceof GrokModelMismatchError) return true;
+  if (error instanceof AcpWarmSessionClosedError) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    message === CAPACITY_RETRY_EXHAUSTED_TEXT ||
+    message === CAPACITY_RETRY_SIDE_EFFECT_TEXT ||
+    /402\s*Payment\s*Required|usage balance exhausted|账号额度耗尽/i.test(message)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpTurnResult> {
+  const warm = opts.warmSession;
+  if (!warm) {
+    return runGrokAcpTurnCore(opts, undefined, false);
+  }
+  return warm.runExclusive(async () => {
+    try {
+      return await runGrokAcpTurnCore(opts, warm, true);
+    } catch (error) {
+      if (error instanceof WarmTurnFallbackError) {
+        if (warm.isClosed()) {
+          throw new AcpWarmSessionClosedError();
+        }
+        opts.onStderr?.(
+          `[${opts.runtimeLabel ?? "grok"}] warm ACP session failed (${error.causeMessage}); falling back to cold restart`,
+        );
+        return await runGrokAcpTurnCore(opts, warm, false);
+      }
+      throw error;
+    }
+  });
+}
+
+async function runGrokAcpTurnCore(
+  opts: GrokAcpTurnOptions,
+  warm: AcpWarmSessionManager | undefined,
+  allowWarmReuse: boolean,
+): Promise<GrokAcpTurnResult> {
   const timeoutMs = opts.timeoutMs ?? 120_000;
   // #261 P1 redirect — handshake (init+auth+session) is a separate
   // class of operation from the unbounded prompt stream and must fail
@@ -270,12 +381,85 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
   // set a tight `timeoutMs` still get a coherent (≤ timeoutMs) deadline.
   const handshakeTimeoutMs = opts.handshakeTimeoutMs ?? Math.min(45_000, timeoutMs);
   const drainMs = opts.drainMs ?? 15_000;
-  const childEnv = { ...process.env, ...opts.env };
-  const client = new GrokAcpClient(opts.runtimeLabel ?? "grok");
-  const state = newGrokTurnState(opts.sessionId);
+  const rawChildEnv: NodeJS.ProcessEnv = { ...process.env, ...opts.env, ...(opts.managedChildEnv ?? {}) };
+  // #6005 — A warm ACP child serves multiple tasks; never bake a per-turn volatile key
+  // like `CURRENT_TASK_ID` into the persistent child's environment or context fingerprint.
+  const childEnv = warm ? stripVolatileAcpWarmEnv(rawChildEnv) : rawChildEnv;
+  const _hintEnabled = (childEnv.ANET_GROK_BACKEND_TOOLS_HINT ?? "on").toLowerCase() !== "off";
+  const resolvedBinary = opts.binary ?? "grok";
+  const resolvedArgv = opts.argv ?? grokAgentStdioArgs(opts.model);
+  const turnGeneration = warm ? warm.currentGeneration() : 0;
+  const contextKey = warm
+    ? computeAcpWarmContextKey({
+        binary: resolvedBinary,
+        argv: resolvedArgv,
+        cwd: opts.cwd,
+        model: opts.model,
+        mcpServers: opts.mcpServers,
+        protocolVersion: opts.protocolVersion,
+        authMethodPreference: opts.authMethodPreference,
+        backendToolsHintEnabled: _hintEnabled,
+        env: childEnv,
+      })
+    : "";
+  const warmLookup = warm && allowWarmReuse
+    ? await warm.takeMatchingWithReason(contextKey, opts.sessionId)
+    : null;
+  const warmEntry = warmLookup?.entry ?? null;
+  const warmMissReason: AcpWarmMissReason | undefined = !warm
+    ? undefined
+    : warmEntry
+      ? undefined
+      : !allowWarmReuse
+        ? "fallback"
+        : warmLookup?.reason ?? "no_entry";
+  const reusedWarm = warmEntry !== null;
+  const client = warmEntry ? warmEntry.client : new GrokAcpClient(opts.runtimeLabel ?? "grok");
+  warm?.trackInFlight(client);
 
+  let clientExited = false;
+  const onExitTrack = () => { clientExited = true; };
+  client.on("exit", onExitTrack);
+
+  const state = newGrokTurnState(opts.sessionId);
+  let acceptingPromptUpdates = false;
+  let retained = false;
+
+  // 握手期（acceptingPromptUpdates=false）收到的 assistant 文本 = session/load 回放出来的历史。
+  let handshakeReplayText = "";
+  let consumedReported = false;
+  const reportConsumedOnce = () => {
+    if (consumedReported) return;
+    consumedReported = true;
+    opts.onConsumed?.();
+  };
   const onNotification = (msg: GrokAcpNotification) => {
-    reduceGrokAcpNotification(state, msg);
+    if (!acceptingPromptUpdates) {
+      const p: any = (msg as any)?.params;
+      const u: any = p?.update;
+      if (msg?.method === "session/update" && u?.sessionUpdate === "agent_message_chunk" && u?.content?.type === "text" && typeof u.content.text === "string") {
+        handshakeReplayText += u.content.text;
+      }
+    }
+    reduceGrokAcpNotification(state, msg, { ignoreTurnUpdates: !acceptingPromptUpdates });
+    if (acceptingPromptUpdates && msg?.method === "session/update") {
+      const p: any = (msg as any)?.params;
+      if (p?._meta?.isReplay !== true && p?.update && typeof p.update === "object") {
+        const update = p.update as Record<string, unknown>;
+        const kind = update.sessionUpdate;
+        // #6007 — 首条非回放实时执行通知（思考/工具/正文）即证明运行时已进入执行，
+        // 立刻幂等触发 onConsumed，不再等到整轮 promptRequest 结束（可能长达 10+ 分钟）。
+        if (
+          kind === "agent_thought_chunk" ||
+          kind === "tool_call" ||
+          kind === "tool_call_update" ||
+          kind === "agent_message_chunk"
+        ) {
+          reportConsumedOnce();
+        }
+        opts.onLiveUpdate?.(update);
+      }
+    }
     opts.onEvent?.(msg, state);
   };
   client.on("notification", onNotification);
@@ -296,103 +480,75 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
   if (opts.onStderr) client.on("stderr", onStderr);
 
   try {
-    client.start({ cwd: opts.cwd, env: childEnv, binary: opts.binary, model: opts.model, argv: opts.argv });
+    let sessionId: string;
+    let modelCheck: { effectiveModel?: string; modelSource: GrokModelSource };
 
-    // #205 RFC-021 Path A — request Grok backend tools (X search, video
-    // gen, web search/fetch) via _meta capability hint. ACP spec has no
-    // first-class "client requests these tools" field, so we use the
-    // `_meta` free-form extension point — which Grok already exercises
-    // in init responses (`_meta.grokShell:true`, `_meta.x.ai/fs_notify:true`).
-    // We send the hint on BOTH the request-level `_meta` and the nested
-    // `clientCapabilities._meta` so Grok can read it from whichever layer
-    // its server-side handler consumes (通信牛 review gate #2).
-    //
-    // Tool names are verbatim from the Grok backend (captured from real
-    // session traces; see docs/research/grok-x-search-capability-probe.md).
-    // The hint is silently ignored by any agent that doesn't recognise
-    // the `x.ai/` namespace — fail-safe per ACP `_meta` semantics.
-    //
-    // Hard-gate (per RFC-021 review gate #5): the Phase 2 Docker smoke
-    // must verify the hint actually changes Grok's tool registry
-    // behaviour (i.e. probe-prompt yields a `tool_call` with
-    // `title: "X search:"` only when hint is present), not just that
-    // Grok echoes the meta back. If gate fails, we do NOT ship.
-    //
-    // Emergency escape hatch: set `ANET_GROK_BACKEND_TOOLS_HINT=off` to
-    // suppress the hint entirely (preserves pre-#205 behaviour). Useful
-    // if a future Grok release rejects unknown `_meta` keys.
-    //
-    // #205 Phase 2 HARD GATE 实证结果 (2026-05-28): Grok 0.2.3 agent stdio
-    // **不 honor** 这个 hint。Path A 失败, 留 hint 注入作 forward-compat
-    // (将来 Grok 升版本 honor 这个 key 立即生效零代价)。RFC-021 §11
-    // records the negative evidence; do NOT advertise X-search availability
-    // to users until Path C upstream PR lands.
-    //
-    // Opt-in TUI fallback (per 通信牛 review gate #4): set
-    // `ANET_GROK_TUI_FALLBACK=1` to acknowledge the trade-off
-    // (loses #204 ACP isolation, regresses cwd/config/attribution
-    // discipline) in exchange for working backend tools. Full TUI exec
-    // routing is deferred (separate Phase, not in #205 scope) — this
-    // env var today only emits a startup warn so the user knows the
-    // flag is recognised. ACP-stdio runtime continues regardless.
-    const _hintEnabled = (childEnv.ANET_GROK_BACKEND_TOOLS_HINT ?? "on").toLowerCase() !== "off";
-    if ((childEnv.ANET_GROK_TUI_FALLBACK ?? "").toLowerCase() === "1") {
-      // Visible via opts.onStderr → cli.ts warn() — surfaces in `anet logs`.
-      opts.onStderr?.(
-        `[grok] ANET_GROK_TUI_FALLBACK=1 recognised — full TUI exec routing ` +
-        `is deferred (#205 follow-up). Continuing on ACP stdio path. To use ` +
-        `Grok's backend tools (X search / video_gen), see RFC-021 §11.`,
-      );
+    if (warmEntry) {
+      // #6005 warm hit: child is already initialized, authenticated, and loaded on the
+      // exact matching session/model/cwd/mcpServers/env — skip straight to session/prompt.
+      sessionId = warmEntry.sessionId;
+      state.sessionId = sessionId;
+      if (warmEntry.effectiveModel) state.modelId = warmEntry.effectiveModel;
+      modelCheck = { effectiveModel: warmEntry.effectiveModel, modelSource: warmEntry.modelSource };
+      await opts.onSession?.(sessionId);
+    } else {
+      if (warm?.isClosed()) {
+        throw new AcpWarmSessionClosedError();
+      }
+      opts.onPhase?.("spawning");
+      client.start({
+        cwd: opts.cwd,
+        env: childEnv,
+        ...(warm ? { omitEnvKeys: VOLATILE_ACP_WARM_ENV_KEYS } : {}),
+        binary: opts.binary,
+        model: opts.model,
+        argv: opts.argv,
+        nodeDir: opts.nodeDir,
+        warn: opts.warn,
+      });
+
+      if ((childEnv.ANET_GROK_TUI_FALLBACK ?? "").toLowerCase() === "1") {
+        // Visible via opts.onStderr → cli.ts warn() — surfaces in `anet logs`.
+        opts.onStderr?.(
+          `[grok] ANET_GROK_TUI_FALLBACK=1 recognised — full TUI exec routing ` +
+          `is deferred (#205 follow-up). Continuing on ACP stdio path. To use ` +
+          `Grok's backend tools (X search / video_gen), see RFC-021 §11.`,
+        );
+      }
+      const initParams: Record<string, unknown> = buildAcpInitParams({
+        protocolVersion: opts.protocolVersion,
+        backendToolsHintEnabled: _hintEnabled,
+      });
+      // #261 P1 redirect (2026-06-28) — handshake (initialize / authenticate
+      // / session/new|load) now uses `handshakeTimeoutMs` (default 45s),
+      // decoupled from the long-running `session/prompt` deadline.
+      opts.onPhase?.("connecting");
+      const init = await client.request<InitializeResponse>("initialize", initParams, handshakeTimeoutMs);
+      const authMethod = selectAuthMethod(init, childEnv, opts.authMethodPreference, opts.runtimeLabel ?? "grok");
+      await client.request("authenticate", { methodId: authMethod, meta: { headless: true } }, handshakeTimeoutMs);
+
+      const mcpServers = opts.mcpServers ?? [];
+      const sessionExtra = _hintEnabled
+        ? { _meta: { "x.ai/requestedBackendTools": BACKEND_TOOLS_HINT } }
+        : {};
+      opts.onPhase?.("loading_session");
+      const session = opts.sessionId
+        ? await client.request<SessionResponse>("session/load", { sessionId: opts.sessionId, cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs)
+        : await client.request<SessionResponse>("session/new", { cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs);
+
+      const resolvedSessionId = extractSessionId(session) ?? opts.sessionId;
+      if (!resolvedSessionId) throw new Error(`${opts.runtimeLabel ?? "grok"} ACP session response did not include sessionId`);
+      sessionId = resolvedSessionId;
+
+      state.sessionId = sessionId;
+      await opts.onSession?.(sessionId);
+
+      // #1958 — pin the session to the configured model and verify the readback.
+      opts.onPhase?.("setting_model");
+      modelCheck = await applyConfiguredModel(client, sessionId, session, state, opts, handshakeTimeoutMs);
     }
-    const initParams: Record<string, unknown> = buildAcpInitParams({
-      protocolVersion: opts.protocolVersion,
-      backendToolsHintEnabled: _hintEnabled,
-    });
-    // #261 P1 redirect (2026-06-28) — handshake (initialize / authenticate
-    // / session/new|load) now uses `handshakeTimeoutMs` (default 45s),
-    // decoupled from the long-running `session/prompt` deadline. Pre-fix
-    // all three handshake requests inherited the 300s prompt timeout, so
-    // a wedged `initialize` would burn the full prompt window before the
-    // operator saw a failure signal.
-    const init = await client.request<InitializeResponse>("initialize", initParams, handshakeTimeoutMs);
-    const authMethod = selectAuthMethod(init, childEnv, opts.authMethodPreference, opts.runtimeLabel ?? "grok");
-    await client.request("authenticate", { methodId: authMethod, meta: { headless: true } }, handshakeTimeoutMs);
 
-    // #204 — pass through the caller's mcpServers list; empty array preserves
-    // pre-#204 behaviour so existing callers that don't yet build the entry
-    // don't change shape silently. When non-empty, this overrides the cwd
-    // `.mcp.json` lookup and Grok runs with the per-session env we injected.
-    //
-    // #205 RFC-021 — also tag session/new and session/load with the same
-    // backend-tools hint at the session level (second of the two slots
-    // 通信牛 review gate #2 required). Some agents consume the hint at
-    // session-create time rather than at initialize-time; we cover both.
-    const mcpServers = opts.mcpServers ?? [];
-    const sessionExtra = _hintEnabled
-      ? { _meta: { "x.ai/requestedBackendTools": BACKEND_TOOLS_HINT } }
-      : {};
-    const session = opts.sessionId
-      ? await client.request<SessionResponse>("session/load", { sessionId: opts.sessionId, cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs)
-      : await client.request<SessionResponse>("session/new", { cwd: opts.cwd, mcpServers, ...sessionExtra }, handshakeTimeoutMs);
-
-    const sessionId = extractSessionId(session) ?? opts.sessionId;
-    if (!sessionId) throw new Error(`${opts.runtimeLabel ?? "grok"} ACP session response did not include sessionId`);
-
-    state.sessionId = sessionId;
-    await opts.onSession?.(sessionId);
-
-    // #1958 — pin the session to the configured model and verify the readback.
-    const modelCheck = await applyConfiguredModel(client, sessionId, session, state, opts, handshakeTimeoutMs);
-
-    // #211 — session/prompt is the only unbounded request in this flow
-    // (the agent streams `session/update` chunks for the entire duration
-    // of the LLM turn, which for batch tool runs like video generation
-    // can comfortably exceed five minutes of wall clock). Treat the
-    // configured `timeoutMs` as an idle threshold rather than a hard
-    // deadline: any streamed frame resets the timer, so long-running
-    // turns no longer get falsely killed mid-flight, but a genuinely
-    // stuck agent (no frames for `timeoutMs`) still surfaces an error
-    // with a hint that the work may still be running in the background.
+    // #211 — session/prompt is the only unbounded request in this flow.
     // Board #656. The idle timer belongs to one prompt request. A capacity
     // rejection settles that request (timer cleared) before the backoff, so
     // the wait is not an idle timeout. Same session, same prompt, no model change.
@@ -401,15 +557,27 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
     for (;;) {
       const toolsAtStart = state.toolCalls;
       try {
-        const promptRequest = client.requestWithIdleTimeout("session/prompt", {
-          sessionId,
-          prompt: [{ type: "text", text: opts.prompt }],
-        }, timeoutMs);
-        opts.onSubmitted?.();
-        promptResponse = await promptRequest;
-        opts.onConsumed?.();
+        // Do not acknowledge a stop during session setup, retry backoff, or
+        // the drain after the runtime has already ended this prompt.
+        const activeTurn: ActiveAcpTurn = { client, sessionId, runtime: "acp" };
+        setActiveAcpTurn(activeTurn);
+        try {
+          acceptingPromptUpdates = true;
+          opts.onPhase?.("prompting");
+          const promptRequest = client.requestWithIdleTimeout("session/prompt", {
+            sessionId,
+            prompt: [{ type: "text", text: opts.prompt }],
+          }, timeoutMs);
+          opts.onSubmitted?.();
+          promptResponse = await promptRequest;
+        } finally {
+          clearActiveAcpTurn(activeTurn);
+        }
+        reportConsumedOnce();
         break;
       } catch (error) {
+        acceptingPromptUpdates = false;
+        if (opts.shouldSuppressRetry?.()) throw error;
         const message = error instanceof Error ? error.message : String(error);
         const decision = capacityRetryDecision(capacityRetries, message, state.toolCalls > toolsAtStart);
         if (decision.action !== "retry") {
@@ -430,32 +598,85 @@ export async function runGrokAcpTurn(opts: GrokAcpTurnOptions): Promise<GrokAcpT
     }
     await waitForPromptDrain(state, drainMs);
 
+    const stopReason = acpPromptStopReason(promptResponse, state.lastStopReason);
+    const canRetain =
+      Boolean(warm) &&
+      !warm!.isClosed() &&
+      warm!.idleTtlMs > 0 &&
+      stopReason !== "cancelled" &&
+      !opts.shouldSuppressRetry?.() &&
+      (warmEntry ? warmEntry.alive : !clientExited);
+    if (warm && canRetain) {
+      if (warmEntry) {
+        retained = warm.retainExisting(warmEntry, turnGeneration);
+      } else {
+        retained = await warm.storeNew({
+          client,
+          sessionId,
+          contextKey,
+          effectiveModel: modelCheck.effectiveModel,
+          modelSource: modelCheck.modelSource,
+          turnGeneration,
+        });
+      }
+    }
+
     return {
       sessionId,
       replyText: state.replyText,
-      stopReason: state.lastStopReason,
+      ...(handshakeReplayText ? { handshakeReplayText } : {}),
+      // Standard ACP returns the reason on session/prompt. Grok also emits
+      // its own prompt_complete notification, which older builds rely on.
+      stopReason,
       promptResponse,
       state,
       effectiveModel: modelCheck.effectiveModel,
       modelSource: modelCheck.modelSource,
+      ...(reusedWarm ? { reusedWarmSession: true } : warmMissReason ? { warmMissReason } : {}),
     };
+  } catch (error) {
+    if (error instanceof AcpWarmSessionClosedError) {
+      throw error;
+    }
+    if (
+      reusedWarm &&
+      warm &&
+      !warm.isClosed() &&
+      !opts.shouldSuppressRetry?.() &&
+      state.toolCalls === 0 &&
+      !isNonRetryableWarmPromptError(error)
+    ) {
+      throw new WarmTurnFallbackError(sanitizeWarmFallbackCause(error));
+    }
+    throw attachAcpUserReplyText(error, opts.runtimeLabel ?? "grok");
   } finally {
+    // 回合结束就撤销监听：热复用时绝不遗留跨回合监听器，冷退或失败时彻底关停子进程。
     client.off("notification", onNotification);
+    client.off("exit", onExitTrack);
     if (opts.onStderr) {
       client.off("stderr", onStderr);
       // Flush trailing partial line (if any) so we don't lose the last
       // chunk of stderr output (e.g. an error without a newline).
       if (stderrBuffer.trim()) opts.onStderr(stderrBuffer);
     }
-    await client.close().catch(() => undefined);
+    warm?.clearInFlight(client);
+    if (!retained) {
+      if (warm && warmEntry) {
+        await warm.discard(warmEntry);
+      } else {
+        await client.close().catch(() => undefined);
+      }
+    }
   }
 }
 
 async function waitForPromptDrain(state: GrokTurnState, drainMs: number): Promise<void> {
   if (state.promptComplete || drainMs <= 0) return;
   const started = Date.now();
-  while (!state.promptComplete && Date.now() - started < drainMs) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  while (!state.promptComplete) {
+    const remaining = drainMs - (Date.now() - started);
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(50, remaining)));
   }
 }
 
@@ -520,9 +741,10 @@ async function applyConfiguredModel(
     }
   } catch (err) {
     const { code, message, data } = rpcErrorParts(err);
+    const label = opts.runtimeLabel ?? "grok";
     if (code === -32601 || /method not found/i.test(message)) {
       opts.onStderr?.(
-        `[grok] #1958 this grok build has no session/set_model (${message}); ` +
+        `[${label}] #1958 this ${label} build has no session/set_model (${message}); ` +
         `model "${requested}" was passed on argv only — the session may still run its own model.`,
       );
       return { effectiveModel: requested, modelSource: "argv" };

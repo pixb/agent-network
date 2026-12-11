@@ -25,11 +25,40 @@ export interface AgyProbeDeps {
 
 const NEEDS_LOGIN_RE = /(please (log ?in|sign ?in)|run:? ?agy (acp )?--?login|no supported non-interactive auth method|not (logged|signed) in|unauthori[sz]ed)/i;
 
-/** 把 `agy models` 的输出解析成模型名列表。只接受像 `provider/model` 或纯模型名的单行；畸形行丢弃。 */
+const MODEL_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,120}$/;
+const HEADER_LINE_RE = /^(available|models|usage|fetching|loading|error|warning|note)\b/i;
+
+/** 把 `agy models` 的输出解析成模型名列表。兼容真机 `<slug>\t<显示名>`、双空格分列和单列 `<slug>`；说明/畸形行丢弃。 */
 export function parseAgyModels(stdout: string): string[] | null {
-  const lines = stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-  const models = lines.filter(l => /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,120}$/.test(l) && !/^(available|models|usage)/i.test(l));
-  return models.length ? models : null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || HEADER_LINE_RE.test(line)) continue;
+    let candidate = line;
+    const tabIdx = line.indexOf("\t");
+    if (tabIdx > 0) {
+      candidate = line.slice(0, tabIdx).trim();
+    } else if (/\s{2,}/.test(line)) {
+      candidate = line.split(/\s{2,}/)[0].trim();
+    }
+    if (!MODEL_SLUG_RE.test(candidate) || HEADER_LINE_RE.test(candidate) || seen.has(candidate)) continue;
+    seen.add(candidate);
+    out.push(candidate);
+  }
+  return out.length ? out : null;
+}
+
+/** 纯函数：把 `agy models` 的退出码与 stdout/stderr 归类为模型清单和登录态。 */
+export function classifyAgyModelsOutput(out: { status: number | null; stdout: string; stderr: string }): AgyProbeResult {
+  const combined = `${out.stdout}\n${out.stderr}`;
+  if (out.status === 0) {
+    const models = parseAgyModels(out.stdout);
+    // 成功但没有可解析的模型行 ⇒ 不报清单；登录态仍可判为已登录（命令本身跑通了）
+    return { models, loginState: "logged_in" };
+  }
+  if (NEEDS_LOGIN_RE.test(combined)) return { models: null, loginState: "needs_login" };
+  return { models: null, loginState: "unknown" };
 }
 
 /** 一次探测。**永不抛出**：任何异常都是 unknown。 */
@@ -44,14 +73,7 @@ export function probeAgy(deps: AgyProbeDeps): AgyProbeResult {
   } catch {
     return { models: null, loginState: "unknown" };
   }
-  const combined = `${out.stdout}\n${out.stderr}`;
-  if (out.status === 0) {
-    const models = parseAgyModels(out.stdout);
-    // 成功但没有可解析的模型行 ⇒ 不报清单；登录态仍可判为已登录（命令本身跑通了）
-    return { models, loginState: "logged_in" };
-  }
-  if (NEEDS_LOGIN_RE.test(combined)) return { models: null, loginState: "needs_login" };
-  return { models: null, loginState: "unknown" };
+  return classifyAgyModelsOutput(out);
 }
 
 export interface AgyCatalogCache {
@@ -59,12 +81,30 @@ export interface AgyCatalogCache {
   current(now?: number): AgyProbeResult;
   /** 后台刷新（带 single-flight）；失败不影响已有结果。 */
   refresh(now?: number): Promise<AgyProbeResult>;
+  /** 强制立即重探（忽略 TTL；若已有在途探测，等它结束后再重探一次，确保拿到登录/切号后的最新态）。 */
+  forceRefresh(now?: number): Promise<AgyProbeResult>;
 }
 
 export function createAgyCatalogCache(deps: AgyProbeDeps, ttlMs = 10 * 60_000): AgyCatalogCache {
   let last: AgyProbeResult = { models: null, loginState: "unknown" };
   let lastAt = 0;
   let inflight: Promise<AgyProbeResult> | null = null;
+  const runProbe = (now: number): Promise<AgyProbeResult> => {
+    // inflight 必须在 promise **外面**清除：写在 async 体内的 finally 会被下面的赋值
+    // 立刻覆盖回一个已完成的 promise，导致之后再也不探测（实测踩到过）。
+    const job = (async () => {
+      try {
+        last = probeAgy(deps);
+        lastAt = now;
+      } catch {
+        // 探测异常：保留旧值（可能是 unknown），绝不让心跳失败
+      }
+      return last;
+    })();
+    inflight = job;
+    void job.finally(() => { if (inflight === job) inflight = null; });
+    return job;
+  };
   return {
     current(now = Date.now()) {
       if (lastAt && now - lastAt <= ttlMs) return last;
@@ -73,20 +113,13 @@ export function createAgyCatalogCache(deps: AgyProbeDeps, ttlMs = 10 * 60_000): 
     async refresh(now = Date.now()) {
       if (inflight) return inflight;
       if (lastAt && now - lastAt <= ttlMs) return last;
-      // inflight 必须在 promise **外面**清除：写在 async 体内的 finally 会被下面的赋值
-      // 立刻覆盖回一个已完成的 promise，导致之后再也不探测（实测踩到过）。
-      const job = (async () => {
-        try {
-          last = probeAgy(deps);
-          lastAt = now;
-        } catch {
-          // 探测异常：保留旧值（可能是 unknown），绝不让心跳失败
-        }
-        return last;
-      })();
-      inflight = job;
-      void job.finally(() => { if (inflight === job) inflight = null; });
-      return job;
+      return runProbe(now);
+    },
+    async forceRefresh(now = Date.now()) {
+      if (inflight) {
+        try { await inflight; } catch { /* ignore */ }
+      }
+      return runProbe(now);
     },
   };
 }

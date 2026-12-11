@@ -54,12 +54,12 @@ features:
   <div class="desktop-download-copy">
     <span class="eyebrow">DESKTOP AND MOBILE</span>
     <h2 id="desktop-download-title">Download and start collaborating</h2>
-    <p>Installers live on the download page and follow the current published release. Mac and Windows connect to the same Hubs, accounts, and conversations.</p>
+    <p>Installers live on the download page and follow the current published release. <a href="/en/changelog">Read the release notes</a> to see what changed. Mac and Windows connect to the same Hubs, accounts, and conversations.</p>
     <div class="download-note">The Mac build is Apple silicon. Windows is 64-bit Windows 10/11. iOS is TestFlight only, and the public link is not open yet.</div>
   </div>
   <div class="download-grid">
     <a class="download-card download-card-primary" href="/en/download#macos"><span class="download-platform">Desktop</span><strong>macOS / Windows / Linux</strong><small>Open the latest installers</small></a>
-    <a class="download-card" href="/en/download#android"><span class="download-platform">Phone</span><strong>Android / iOS</strong><small>Android package; iOS uses TestFlight</small></a>
+    <a class="download-card" href="/en/download#android"><span class="download-platform">Phone</span><strong>Android / HarmonyOS / iOS</strong><small>Android package; HarmonyOS coming soon; iOS uses TestFlight</small></a>
   </div>
 </section>
 

@@ -110,6 +110,21 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_user_inbox_user_acked
     ON user_inbox(user_id, acked, created_at);
 
+  -- 2026-11-23 —— App 聊天页每 5s 拉一次「我的私信/通知」：
+  --   SELECT ... FROM user_inbox WHERE user_id=?1 ORDER BY created_at DESC LIMIT 100
+  -- 上面那条索引是 (user_id, acked, created_at)，而这条查询**不过滤 acked** ⇒ 用不上
+  -- created_at，只能 TEMP B-TREE 排序（线上 6920 行时单次 ~60ms）。补一条对齐排序的索引。
+  CREATE INDEX IF NOT EXISTS idx_user_inbox_user_created
+    ON user_inbox(user_id, created_at DESC);
+
+  -- 2026-11-23 —— App 聊天页的另一条轮询 /api/messages?alias=…：
+  --   SELECT ... FROM inbox WHERE created_at >= ?1 AND session_name = ?2 ORDER BY created_at DESC LIMIT n
+  -- 线上 EXPLAIN 是 **SCAN inbox**（95,254 行）+ TEMP B-TREE 排序，单次实测 122ms，
+  -- 停顿窗口里记到过 1084ms 的 slow-sql（还带逐行 EXISTS task_late_replies）。
+  -- 补 (session_name, created_at DESC)：EQ + range 直接走索引，且顺序已满足 ORDER BY。
+  CREATE INDEX IF NOT EXISTS idx_inbox_session_created
+    ON inbox(session_name, created_at DESC);
+
   CREATE TABLE IF NOT EXISTS completions (
     id               TEXT PRIMARY KEY,
     session_name     TEXT NOT NULL,
@@ -507,6 +522,11 @@ for (const ddl of [
   // admin 2026-11-15:节点「职责介绍」—— 给其他节点 / 人看的「我负责什么、能干什么」(AGENTS.md 是给自己看的)。
   // 和 display_name / team 一样走 PUT /api/nodes/:id/attrs,受 attrs_revision 乐观锁保护。
   `ALTER TABLE nodes ADD COLUMN description TEXT`,
+  // #5975: 节点代理创建的子节点谱系与授权人记录（NULL = 人类/人工创建，非 NULL = 节点创建）。
+  // owner_user_id 对节点创建的子节点初始为 NULL；创建者节点被删除时自动归属网络 owner/admin 防孤儿。
+  `ALTER TABLE nodes ADD COLUMN created_by_node_id TEXT`,
+  `ALTER TABLE nodes ADD COLUMN created_by_node_alias TEXT`,
+  `ALTER TABLE nodes ADD COLUMN created_by_grant_by TEXT`,
 ]) {
   try {
     db.exec(ddl);
@@ -612,6 +632,36 @@ db.exec(`CREATE TABLE IF NOT EXISTS daemon_provider_applications (
 db.exec(`CREATE TABLE IF NOT EXISTS daemon_provider_logins (
   request_id TEXT PRIMARY KEY, intent_json TEXT NOT NULL
 )`);
+
+// #6074 (#6072 PR2) — Short-lived OpenCode V2 Provider encrypted RPC relay.
+// Credential payloads are AES-GCM encrypted in ciphertext/iv/tag and physically
+// wiped (set NULL) upon one-shot node pull, terminal ack, or TTL expiry (90s).
+db.exec(`CREATE TABLE IF NOT EXISTS opencode_v2_provider_requests (
+  request_id         TEXT PRIMARY KEY,
+  network_id         TEXT NOT NULL,
+  target_node_id     TEXT NOT NULL,
+  executor_node_id   TEXT NOT NULL,
+  requested_by       TEXT NOT NULL,
+  created_by_token   TEXT NOT NULL,
+  op                 TEXT NOT NULL,
+  status             TEXT NOT NULL,
+  ciphertext         BLOB,
+  iv                 BLOB,
+  tag                BLOB,
+  plain_payload_json TEXT,
+  result_json        TEXT,
+  error_code         TEXT,
+  error_message      TEXT,
+  error_http_status  INTEGER,
+  created_at         INTEGER NOT NULL,
+  pulled_at          INTEGER,
+  completed_at       INTEGER,
+  expires_at         INTEGER NOT NULL
+)`);
+db.exec(`CREATE INDEX IF NOT EXISTS idx_ocv2_prov_req_net_node
+  ON opencode_v2_provider_requests(network_id, target_node_id, status)`);
+db.exec(`CREATE INDEX IF NOT EXISTS idx_ocv2_prov_req_expires
+  ON opencode_v2_provider_requests(status, expires_at)`);
 
 // At most one row per node may be in a non-terminal state at a time
 // (single-flight enforced at the tool layer; this table just stores).
@@ -749,6 +799,8 @@ for (const ddl of [
   // #711 不绑网络的用户令牌分两类:'login' = 浏览器 / app 的登录会话;'cli' = anet 命令行登录、
   // POST /api/auth/tokens 建的具名脚本令牌。只用于展示和 keep_cli_tokens 那条显式保留路径;节点 / 网络令牌(network_id 非空)不填。
   "ALTER TABLE api_tokens ADD COLUMN kind TEXT",
+  // #5975: 节点代理创建的子节点令牌锚点（配合 role='node_child' 彻底切断子节点借用人类 admin/owner 角色提权）。
+  "ALTER TABLE api_tokens ADD COLUMN delegated_from_node_id TEXT",
 ]) {
   try { db.exec(ddl); }
   catch (e: any) {
@@ -897,6 +949,20 @@ try {
 } catch (e: any) {
   if (!/duplicate column|already exists/i.test(e?.message || "")) throw e;
 }
+// #5975: 节点代理创建请求元数据（限流索引 + 首次注册落谱系与权限上限）。
+for (const ddl of [
+  `ALTER TABLE node_create_requests ADD COLUMN created_by_node_id TEXT`,
+  `ALTER TABLE node_create_requests ADD COLUMN created_by_node_alias TEXT`,
+  `ALTER TABLE node_create_requests ADD COLUMN created_by_grant_by TEXT`,
+  `ALTER TABLE node_create_requests ADD COLUMN child_permission_mode TEXT`,
+]) {
+  try {
+    db.exec(ddl);
+  } catch (e: any) {
+    if (!/duplicate column|already exists/i.test(e?.message || "")) throw e;
+  }
+}
+db.exec(`CREATE INDEX IF NOT EXISTS idx_ncr_creator_node_created ON node_create_requests(created_by_node_id, created_at)`);
 if (db.dialect === "sqlite" && db.atomicTransactions === true && db.transactionalFeaturesRefusal === null) {
   db.exec(sessionSourceCreateGuards);
 }
@@ -1013,19 +1079,73 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_providers_network ON providers(network_id);
 `);
-// #907 network-owned Provider configuration. Keys remain in network_secrets.
+// #907 / #6098 network-owned Provider configuration + cross-runtime binding ledger.
+// Keys remain in network_secrets. Verification & binding columns are migrated idempotently
+// below for both SQLite and PostgreSQL (PgAdapter translates INTEGER -> BIGINT).
 db.exec(`
   CREATE TABLE IF NOT EXISTS hub_provider_configs (
     network_id TEXT NOT NULL, provider_id TEXT NOT NULL, revision INTEGER NOT NULL,
     config_json TEXT NOT NULL, secret_key_ref TEXT NOT NULL, updated_at INTEGER NOT NULL,
+    verification TEXT NOT NULL DEFAULT 'not_checked',
+    verified_at INTEGER,
+    verification_message TEXT,
+    verification_latency_ms INTEGER,
     PRIMARY KEY(network_id, provider_id)
   );
   CREATE TABLE IF NOT EXISTS hub_provider_bindings (
     request_id TEXT PRIMARY KEY, network_id TEXT NOT NULL, provider_id TEXT NOT NULL,
     provider_revision INTEGER NOT NULL, daemon_node_id TEXT NOT NULL,
-    daemon_provider_id TEXT NOT NULL, created_at INTEGER NOT NULL
+    daemon_provider_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+    target_kind TEXT NOT NULL DEFAULT 'daemon',
+    target_node_id TEXT,
+    runtime TEXT NOT NULL DEFAULT 'codex-tui',
+    status TEXT NOT NULL DEFAULT 'pending',
+    applied_revision INTEGER,
+    applied_at INTEGER,
+    last_error TEXT
   );
+  CREATE INDEX IF NOT EXISTS idx_hub_provider_bindings_net_prov
+    ON hub_provider_bindings(network_id, provider_id, created_at);
 `);
+export const HUB_PROVIDER_MIGRATION_DDLS: ReadonlyArray<readonly [string, string]> = [
+  ["hub_provider_configs.verification", "ALTER TABLE hub_provider_configs ADD COLUMN verification TEXT NOT NULL DEFAULT 'not_checked'"],
+  ["hub_provider_configs.verified_at", "ALTER TABLE hub_provider_configs ADD COLUMN verified_at INTEGER"],
+  ["hub_provider_configs.verification_message", "ALTER TABLE hub_provider_configs ADD COLUMN verification_message TEXT"],
+  ["hub_provider_configs.verification_latency_ms", "ALTER TABLE hub_provider_configs ADD COLUMN verification_latency_ms INTEGER"],
+  ["hub_provider_bindings.target_kind", "ALTER TABLE hub_provider_bindings ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'daemon'"],
+  ["hub_provider_bindings.target_node_id", "ALTER TABLE hub_provider_bindings ADD COLUMN target_node_id TEXT"],
+  ["hub_provider_bindings.runtime", "ALTER TABLE hub_provider_bindings ADD COLUMN runtime TEXT NOT NULL DEFAULT 'codex-tui'"],
+  ["hub_provider_bindings.status", "ALTER TABLE hub_provider_bindings ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"],
+  ["hub_provider_bindings.applied_revision", "ALTER TABLE hub_provider_bindings ADD COLUMN applied_revision INTEGER"],
+  ["hub_provider_bindings.applied_at", "ALTER TABLE hub_provider_bindings ADD COLUMN applied_at INTEGER"],
+  ["hub_provider_bindings.last_error", "ALTER TABLE hub_provider_bindings ADD COLUMN last_error TEXT"],
+];
+export function migrateHubProviderSchema(
+  targetDb: { exec: (sql: string) => void } = db,
+): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  for (const [col, ddl] of HUB_PROVIDER_MIGRATION_DDLS) {
+    try {
+      targetDb.exec(ddl);
+    } catch (e) {
+      const code = (e as any)?.code;
+      const msg = String((e as any)?.message ?? e ?? "");
+      const dup = code === "42701" || /duplicate column name|already exists/i.test(msg);
+      if (!dup) {
+        errors.push(`${col}: ${msg}`);
+        console.error(`[commhub db] hub_provider schema migration error (${col}: ${msg})`);
+      }
+    }
+  }
+  try {
+    targetDb.exec("CREATE INDEX IF NOT EXISTS idx_hub_provider_bindings_net_prov ON hub_provider_bindings(network_id, provider_id, created_at)");
+  } catch (e) {
+    const msg = String((e as any)?.message ?? e ?? "");
+    errors.push(`idx_hub_provider_bindings_net_prov: ${msg}`);
+  }
+  return { ok: errors.length === 0, errors };
+}
+migrateHubProviderSchema(db);
 db.exec(`
   CREATE TABLE IF NOT EXISTS provider_models (
     model_id        TEXT PRIMARY KEY,
@@ -1045,16 +1165,211 @@ db.exec(`
 // ANET_HUB_SECRET_VAULT_KEY env (lazy gate in vault.ts).
 db.exec(`
   CREATE TABLE IF NOT EXISTS network_secrets (
-    network_id   TEXT NOT NULL,
-    key          TEXT NOT NULL,
-    ciphertext   BLOB NOT NULL,
-    iv           BLOB NOT NULL,
-    tag          BLOB NOT NULL,
-    created_at   INTEGER NOT NULL,
-    updated_at   INTEGER NOT NULL,
+    network_id             TEXT NOT NULL,
+    key                    TEXT NOT NULL,
+    ciphertext             BLOB NOT NULL,
+    iv                     BLOB NOT NULL,
+    tag                    BLOB NOT NULL,
+    version                INTEGER NOT NULL DEFAULT 1,
+    fingerprint            TEXT,
+    delivery_mode          TEXT NOT NULL DEFAULT 'disk_0600',
+    description            TEXT,
+    description_updated_at BIGINT,
+    group_name             TEXT,
+    created_at             BIGINT NOT NULL,
+    updated_at             BIGINT NOT NULL,
     PRIMARY KEY (network_id, key)
   );
 `);
+export const vaultSchemaHealth: { ok: boolean; errors: string[] } = { ok: true, errors: [] };
+function isDuplicateColumnError(err: unknown): boolean {
+  const code = (err as any)?.code;
+  const msg = String((err as any)?.message ?? err ?? "");
+  return code === "42701" || /duplicate column name|already exists/i.test(msg);
+}
+function noteVaultSchemaError(step: string, err: unknown): void {
+  const msg = `${step}: ${(err as any)?.message ?? String(err)}`;
+  vaultSchemaHealth.ok = false;
+  vaultSchemaHealth.errors.push(msg);
+  console.error(`[commhub db] network_secrets schema error (${msg})`);
+}
+for (const [col, ddl] of [
+  ["version", "ALTER TABLE network_secrets ADD COLUMN version INTEGER NOT NULL DEFAULT 1"],
+  ["fingerprint", "ALTER TABLE network_secrets ADD COLUMN fingerprint TEXT"],
+  ["delivery_mode", "ALTER TABLE network_secrets ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'disk_0600'"],
+  ["description", "ALTER TABLE network_secrets ADD COLUMN description TEXT"],
+  ["description_updated_at", "ALTER TABLE network_secrets ADD COLUMN description_updated_at BIGINT"],
+  ["group_name", "ALTER TABLE network_secrets ADD COLUMN group_name TEXT"],
+] as const) {
+  try {
+    db.exec(ddl);
+  } catch (e) {
+    if (!isDuplicateColumnError(e)) noteVaultSchemaError(`add_column_${col}`, e);
+  }
+}
+export function checkVaultSchemaColumns(
+  targetDb: { get: <T = any>(sql: string, ...params: any[]) => T | null | undefined } = db,
+): { ok: boolean; error?: string } {
+  try {
+    targetDb.get(
+      "SELECT version, fingerprint, delivery_mode, description, description_updated_at, group_name FROM network_secrets WHERE 1 = 0",
+    );
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: (e as any)?.message ?? String(e) };
+  }
+}
+const vaultSchemaProbe = checkVaultSchemaColumns(db);
+if (!vaultSchemaProbe.ok) {
+  noteVaultSchemaError("columns_probe", vaultSchemaProbe.error);
+}
+// ANet Hub Phase 2/3 — declarative persistent secret grants & value-free audit logs.
+export const secretGrantsSchemaHealth: { ok: boolean; errors: string[] } = { ok: true, errors: [] };
+function noteSecretGrantsSchemaError(step: string, err: unknown): void {
+  const msg = `${step}: ${(err as any)?.message ?? String(err)}`;
+  secretGrantsSchemaHealth.ok = false;
+  secretGrantsSchemaHealth.errors.push(msg);
+  console.error(`[commhub db] secret_grants schema error (${msg})`);
+}
+db.exec(`
+  CREATE TABLE IF NOT EXISTS secret_grants (
+    grant_id             TEXT PRIMARY KEY,
+    network_id           TEXT NOT NULL,
+    vault_key            TEXT NOT NULL,
+    target_type          TEXT NOT NULL CHECK (target_type IN ('node', 'daemon')),
+    target_id            TEXT NOT NULL,
+    target_env_name      TEXT NOT NULL,
+    delivery_mode        TEXT,
+    status               TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired', 'superseded')),
+    synced_version       INTEGER NOT NULL DEFAULT 0,
+    dispatched_version   INTEGER NOT NULL DEFAULT 0,
+    synced_delivery_mode TEXT,
+    last_activation      TEXT,
+    last_error           TEXT,
+    boot_id              TEXT,
+    granted_by           TEXT NOT NULL,
+    expires_at           BIGINT,
+    created_at           BIGINT NOT NULL,
+    updated_at           BIGINT NOT NULL,
+    last_synced_at       BIGINT
+  );
+  CREATE INDEX IF NOT EXISTS idx_secret_grants_net_key ON secret_grants(network_id, vault_key);
+  CREATE INDEX IF NOT EXISTS idx_secret_grants_target ON secret_grants(network_id, target_type, target_id);
+  CREATE TABLE IF NOT EXISTS secret_audit_logs (
+    audit_id        TEXT PRIMARY KEY,
+    network_id      TEXT NOT NULL,
+    actor_id        TEXT,
+    actor_kind      TEXT NOT NULL,
+    action          TEXT NOT NULL,
+    vault_key       TEXT NOT NULL,
+    target_type     TEXT,
+    target_id       TEXT,
+    target_env_name TEXT,
+    version         INTEGER,
+    detail          TEXT,
+    created_at      BIGINT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_secret_audit_net_created ON secret_audit_logs(network_id, created_at DESC);
+  CREATE TABLE IF NOT EXISTS network_secret_tombstones (
+    network_id    TEXT NOT NULL,
+    key           TEXT NOT NULL,
+    last_version  INTEGER NOT NULL DEFAULT 1,
+    delivery_mode TEXT NOT NULL DEFAULT 'disk_0600',
+    deleted_at    BIGINT NOT NULL,
+    PRIMARY KEY (network_id, key)
+  );
+  CREATE TABLE IF NOT EXISTS secret_grant_node_states (
+    grant_id             TEXT NOT NULL,
+    node_id              TEXT NOT NULL,
+    network_id           TEXT NOT NULL,
+    synced_version       INTEGER NOT NULL DEFAULT 0,
+    dispatched_version   INTEGER NOT NULL DEFAULT 0,
+    synced_delivery_mode TEXT,
+    last_activation      TEXT,
+    last_error           TEXT,
+    boot_id              TEXT,
+    last_synced_at       BIGINT,
+    updated_at           BIGINT NOT NULL,
+    PRIMARY KEY (grant_id, node_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_secret_grant_node_states_net_grant ON secret_grant_node_states(network_id, grant_id);
+`);
+try { db.exec("ALTER TABLE secret_grants ADD COLUMN delivery_mode TEXT"); } catch {}
+try { db.exec("ALTER TABLE secret_grants ADD COLUMN dispatched_version INTEGER NOT NULL DEFAULT 0"); } catch {}
+try { db.exec("ALTER TABLE secret_grants ADD COLUMN synced_delivery_mode TEXT"); } catch {}
+try { db.exec("ALTER TABLE secret_grants ADD COLUMN boot_id TEXT"); } catch {}
+try { db.exec("ALTER TABLE secret_grant_node_states ADD COLUMN dispatched_version INTEGER NOT NULL DEFAULT 0"); } catch {}
+try { db.exec("ALTER TABLE secret_grant_node_states ADD COLUMN synced_delivery_mode TEXT"); } catch {}
+try { db.exec("ALTER TABLE secret_grant_node_states ADD COLUMN boot_id TEXT"); } catch {}
+try { db.exec("ALTER TABLE network_secret_tombstones ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'disk_0600'"); } catch {}
+// Migrate legacy secret_grants schema (table-level UNIQUE + 3-status CHECK) to partial active-only UNIQUE + 'superseded' status.
+// NOTE FOR OPS ROLLBACK: once 'superseded' rows exist, rolling back to <=0.9.0-preview.314 requires restoring the pre-upgrade DB backup together with the binary.
+if (db.dialect === "sqlite") {
+  try {
+    const tbl = db.get<{ sql: string | null }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'secret_grants'");
+    if (tbl?.sql && (!tbl.sql.includes("'superseded'") || /UNIQUE\s*\(/i.test(tbl.sql))) {
+      db.transaction(() => {
+        db.exec(`
+          CREATE TABLE secret_grants_v2 (
+            grant_id             TEXT PRIMARY KEY,
+            network_id           TEXT NOT NULL,
+            vault_key            TEXT NOT NULL,
+            target_type          TEXT NOT NULL CHECK (target_type IN ('node', 'daemon')),
+            target_id            TEXT NOT NULL,
+            target_env_name      TEXT NOT NULL,
+            delivery_mode        TEXT,
+            status               TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired', 'superseded')),
+            synced_version       INTEGER NOT NULL DEFAULT 0,
+            dispatched_version   INTEGER NOT NULL DEFAULT 0,
+            synced_delivery_mode TEXT,
+            last_activation      TEXT,
+            last_error           TEXT,
+            boot_id              TEXT,
+            granted_by           TEXT NOT NULL,
+            expires_at           BIGINT,
+            created_at           BIGINT NOT NULL,
+            updated_at           BIGINT NOT NULL,
+            last_synced_at       BIGINT
+          );
+          INSERT INTO secret_grants_v2 (
+            grant_id, network_id, vault_key, target_type, target_id, target_env_name,
+            delivery_mode, status, synced_version, dispatched_version, synced_delivery_mode, last_activation,
+            last_error, boot_id, granted_by, expires_at, created_at, updated_at, last_synced_at
+          )
+          SELECT
+            grant_id, network_id, vault_key, target_type, target_id, target_env_name,
+            delivery_mode, status, synced_version, dispatched_version, synced_delivery_mode, last_activation,
+            last_error, boot_id, granted_by, expires_at, created_at, updated_at, last_synced_at
+          FROM secret_grants;
+          DROP TABLE secret_grants;
+          ALTER TABLE secret_grants_v2 RENAME TO secret_grants;
+          CREATE INDEX IF NOT EXISTS idx_secret_grants_net_key ON secret_grants(network_id, vault_key);
+          CREATE INDEX IF NOT EXISTS idx_secret_grants_target ON secret_grants(network_id, target_type, target_id);
+        `);
+      });
+    }
+  } catch (e) {
+    noteSecretGrantsSchemaError("sqlite_migrate", e);
+  }
+} else {
+  try {
+    const uCons = db.all<{ conname: string }>(
+      "SELECT conname FROM pg_constraint WHERE conrelid = 'secret_grants'::regclass AND contype = 'u'",
+    );
+    for (const c of uCons) {
+      db.exec(`ALTER TABLE secret_grants DROP CONSTRAINT IF EXISTS "${c.conname.replace(/"/g, '""')}"`);
+    }
+    db.exec("ALTER TABLE secret_grants DROP CONSTRAINT IF EXISTS secret_grants_status_check");
+    db.exec("ALTER TABLE secret_grants ADD CONSTRAINT secret_grants_status_check CHECK (status IN ('active', 'revoked', 'expired', 'superseded'))");
+  } catch (e) {
+    noteSecretGrantsSchemaError("postgres_migrate", e);
+  }
+}
+try {
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_secret_grants_active_unique ON secret_grants(network_id, target_type, target_id, target_env_name) WHERE status = 'active'");
+} catch (e) {
+  noteSecretGrantsSchemaError("active_unique_index", e);
+}
 // probe_results — connectivity matrix history. v3 R3 lock: error_label
 // is HUB-DERIVED ONLY from (status, raw_status_code) — daemon CANNOT
 // submit arbitrary error string. status enum mirrors ProbeAckPayload.
@@ -1093,6 +1408,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_log(user_id);
   CREATE INDEX IF NOT EXISTS idx_audit_network ON audit_log(network_id);
+  CREATE INDEX IF NOT EXISTS idx_audit_net_action_created ON audit_log(network_id, action, created_at DESC);
 `);
 
 // SkillHub — immutable, network-scoped skill submissions. A (network, slug,
@@ -1110,6 +1426,7 @@ db.exec(`
     content           TEXT NOT NULL,
     content_hash      TEXT NOT NULL,
     status            TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'published', 'rejected', 'archived')),
+    auto_sync_network INTEGER NOT NULL DEFAULT 0,
     source_type       TEXT NOT NULL CHECK(source_type IN ('node', 'user')),
     source_alias      TEXT,
     created_by_user   TEXT,
@@ -1124,6 +1441,16 @@ db.exec(`
     ON skillhub_skills(network_id, status, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_skillhub_network_slug
     ON skillhub_skills(network_id, slug, version);
+`);
+// #5990 — Hub Skills full-network auto-sync flag (SQLite + PostgreSQL idempotent migration).
+try {
+  db.exec("ALTER TABLE skillhub_skills ADD COLUMN auto_sync_network INTEGER NOT NULL DEFAULT 0");
+} catch (e: any) {
+  if (!/duplicate column|already exists/i.test(e?.message || "")) throw e;
+}
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_skillhub_network_autosync
+    ON skillhub_skills(network_id, status, auto_sync_network, updated_at DESC);
 `);
 
 // 需求池。长期卡片，按 network 隔离。不是 tasks。
@@ -1694,8 +2021,32 @@ try { db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_network_status ON tasks(netw
 // (57k tasks, 1.9k in the last 24 h) the statement went from ~3 ms (idx_tasks_created + one row lookup per task) to
 // ~0.3 ms; building it there took ~170 ms once. Plain composite index: the same DDL runs on PostgreSQL.
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_created_queue ON tasks(created_at, status, network_id, to_name)"); } catch {}
+// #5614 —— `GET /api/tasks`（通知 / 聊天时间线，limit≤50、skip_stats=1）在 2026-11-26 生产停顿窗口里排第二（单次 ~335ms）。
+// 生产只读副本（13.3 万行）实测：只按网络 424ms、网络 + from_name 346ms —— 都是用单列网络索引取出全网络行再建临时 B 树排序。
+// 三个复合索引都带上排序的两列 (created_at, task_id)，让 `ORDER BY created_at DESC, task_id DESC LIMIT n` 直接按索引倒序取前 n 条：
+// 同规模合成库 340ms → 0.06ms、82ms → 0.07ms；带 to_name 的也不退化（含很少收到任务的节点：0.02 → 0.01ms）。
+// 只带 (network_id, created_at) 不够：规划器会为了省排序改走它、在全网络里逐行过滤 to_name（冷门节点 52ms），所以 to / from 各要一条。
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_network_created ON tasks(network_id, created_at, task_id)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_network_to_created ON tasks(network_id, to_name, created_at, task_id)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_network_from_created ON tasks(network_id, from_name, created_at, task_id)"); } catch {}
+// 同日：不带网络过滤、按发件人取最新任务（`from_name=? ORDER BY created_at DESC, task_id DESC`）走单列 idx_tasks_from + 临时 B 树，
+// 生产 60ms（to_name 那边已有 idx_tasks_to_created，1.5ms）。补对称的一条。
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_from_created ON tasks(from_name, created_at, task_id)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_nodes_network ON nodes(network_id)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_nodes_created_by_node ON nodes(network_id, created_by_node_id)"); } catch {}
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_nodes_created_by_grant ON nodes(network_id, created_by_grant_by)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network ON inbox(network_id)"); } catch {}
+// #5614 —— `GET /api/messages`（App 回复未读 / 通知每 10 s 读一次，limit=300）是 2026-11-26 生产停顿窗口里
+// 耗时第一的路由（单次 ~650ms，5–9 秒停顿里出现 4–8 次）。原因：只有上面的单列索引，
+// `WHERE network_id IN (…) AND created_at >= ? ORDER BY created_at DESC LIMIT n` 要把该网络**全部** inbox 行
+// （生产约 9 万）取出来再建临时 B 树排序 —— 生产只读副本实测整读 7 天 622ms，增量（2 分钟）也要 139ms。
+// 加 (network_id, created_at) 复合索引后按范围倒序直接取前 n 条：同规模合成库整读 105ms → 0.6ms、增量 33ms → 0.01ms，
+// 计划里不再有 TEMP B-TREE。只加索引、不改查询；普通复合索引，PostgreSQL 上同样的 DDL 也成立。
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_network_created ON inbox(network_id, created_at)"); } catch {}
+// 2026-11-27 —— .304 上线后剩下的停顿：02:00 那一串里 `GET /api/messages?limit=gt150` 单次仍 0.66–1.4 秒。
+// 生产只读实测：带网络过滤的形状走上面的复合索引 3.3ms，但**不带网络过滤**的（Hub 管理员 / 跨网络令牌看全部）
+// 没有 inbox(created_at) 索引 ⇒ SCAN inbox + TEMP B-TREE，587ms。补单列时间索引后按时间倒序直接取前 n 条。
+try { db.exec("CREATE INDEX IF NOT EXISTS idx_inbox_created ON inbox(created_at)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_task_events_network ON task_events(network_id)"); } catch {}
 try { db.exec("CREATE INDEX IF NOT EXISTS idx_completions_network ON completions(network_id)"); } catch {}
 
@@ -2517,8 +2868,11 @@ export function logTaskEvent(taskId: string, fromStatus: string | null, toStatus
 
 // RFC-039 F3: queries break created_at ties with SQLite's implicit rowid
 // (insertion order). PostgreSQL has none, so give these tables a real one.
+// #5431: daemon_provider_snapshots (GET/PUT provider routes) and
+// session_source_transports (daemon transport poll) also ORDER BY rowid and
+// failed on PostgreSQL with "column rowid does not exist".
 if (db.dialect === "postgres") {
-  for (const table of ["nodes", "user_inbox", "inbox"]) db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS rowid BIGSERIAL`);
+  for (const table of ["nodes", "user_inbox", "inbox", "daemon_provider_snapshots", "session_source_transports"]) db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS rowid BIGSERIAL`);
 }
 
 // Board #625: common SQLite/PostgreSQL DDL. Adoption records authority, not processes.
@@ -2583,3 +2937,54 @@ db.exec(`
 // 而部门 0 个 Agent。这一列让 Agent 可以被直接放进部门，和人的归属互不覆盖：
 // 显式值优先，没有显式值时仍按负责人的部门推断。
 try { db.exec("ALTER TABLE nodes ADD COLUMN department_id TEXT"); } catch {}
+
+// #5653 — Network-level managed Voice ASR config (Hub encrypted storage & member key distribution).
+// Ciphertext/IV/tag are base64-encoded AES-256-GCM output from vault.ts so
+// schema is portable across SQLite and PostgreSQL and strictly isolated from
+// node-facing network_secrets. Appended at EOF so earlier line anchors stay fixed.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS network_voice_configs (
+    network_id         TEXT PRIMARY KEY,
+    enabled            INTEGER NOT NULL DEFAULT 0,
+    provider           TEXT NOT NULL DEFAULT 'doubao',
+    auth_mode          TEXT NOT NULL DEFAULT 'api-key',
+    app_id             TEXT NOT NULL DEFAULT '',
+    endpoint           TEXT NOT NULL DEFAULT '',
+    stream_endpoint    TEXT NOT NULL DEFAULT '',
+    stream_resource_id TEXT NOT NULL DEFAULT '',
+    key_hint           TEXT NOT NULL DEFAULT '',
+    ciphertext_b64     TEXT NOT NULL DEFAULT '',
+    iv_b64             TEXT NOT NULL DEFAULT '',
+    tag_b64            TEXT NOT NULL DEFAULT '',
+    updated_at         BIGINT NOT NULL,
+    updated_by         TEXT NOT NULL DEFAULT ''
+  );
+`);
+try { db.exec("ALTER TABLE network_voice_configs ADD COLUMN stream_endpoint TEXT NOT NULL DEFAULT ''"); } catch {}
+try { db.exec("ALTER TABLE network_voice_configs ADD COLUMN stream_resource_id TEXT NOT NULL DEFAULT ''"); } catch {}
+
+// External storage relay config (ModelScope / Aliyun OSS / AWS S3).
+// Encrypted at rest via vault.ts (AES-256-GCM) in a dedicated table isolated from
+// node-facing network_secrets. Appended at EOF so earlier line anchors stay fixed.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS network_storage_configs (
+    network_id      TEXT PRIMARY KEY,
+    enabled         INTEGER NOT NULL DEFAULT 0,
+    provider        TEXT NOT NULL DEFAULT 'modelscope',
+    endpoint        TEXT NOT NULL DEFAULT '',
+    region          TEXT NOT NULL DEFAULT '',
+    bucket          TEXT NOT NULL DEFAULT '',
+    repo_id         TEXT NOT NULL DEFAULT '',
+    repo_type       TEXT NOT NULL DEFAULT 'dataset',
+    revision        TEXT NOT NULL DEFAULT 'master',
+    prefix          TEXT NOT NULL DEFAULT 'anet-files',
+    public_base_url TEXT NOT NULL DEFAULT '',
+    max_file_bytes  BIGINT NOT NULL DEFAULT 104857600,
+    key_hint        TEXT NOT NULL DEFAULT '',
+    ciphertext_b64  TEXT NOT NULL DEFAULT '',
+    iv_b64          TEXT NOT NULL DEFAULT '',
+    tag_b64         TEXT NOT NULL DEFAULT '',
+    updated_at      BIGINT NOT NULL,
+    updated_by      TEXT NOT NULL DEFAULT ''
+  );
+`);

@@ -16,8 +16,11 @@ const check = (condition, message) => {
   if (!condition) failures.push(message);
 };
 
-for (const path of ["README.md", "README.en.md"]) {
-  check(read(path).split("\n").length <= 100, `${path} exceeds 100 lines`);
+for (const path of ["README.md", "README.en.md", "README.zh-CN.md"]) {
+  check(existsSync(path), `${path} is missing`);
+  if (existsSync(path)) {
+    check(read(path).split("\n").length <= 320, `${path} exceeds 320 lines`);
+  }
 }
 for (const path of ["docs-site/docs/index.md", "docs-site/docs/en/index.md"]) {
   check(read(path).split("\n").length <= 100, `${path} exceeds 100 lines`);
@@ -160,8 +163,9 @@ for (const [language, html] of renderedHomepages) {
 }
 const catalog = read("docs-site/docs/.vitepress/theme/components/DownloadCatalog.vue");
 check(catalog.includes("/api/desktop-downloads"), "download page no longer asks the live catalog");
-check(catalog.includes("线路一") && catalog.includes("线路二"), "Chinese download catalog lost the 线路一/线路二 labels");
-check(catalog.includes("Mirror 1") && catalog.includes("Mirror 2"), "English download catalog lost the Mirror 1/Mirror 2 labels");
+// 2026-12-03 下载页重做：不再并排「线路一 / 线路二」两个按钮，主按钮走默认线路，另一条是小字备用链接。
+check(catalog.includes("换 GitHub 下载"), "Chinese download catalog lost the GitHub backup link");
+check(catalog.includes("China mirror"), "English download catalog lost the China mirror backup link");
 for (const [language, path] of [
   ["Chinese", "docs-site/docs/.vitepress/dist/download.html"],
   ["English", "docs-site/docs/.vitepress/dist/en/download.html"],

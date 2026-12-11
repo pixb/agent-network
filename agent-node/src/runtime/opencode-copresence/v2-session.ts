@@ -37,7 +37,9 @@ import { publishLaunchHealth, publishSharedLaunchHealth } from "./launcher-healt
 import { waitUntilIdle } from "../idle-wait";
 import { QUEUED_VARIANT_TTL_MS, shouldApplyQueuedVariant } from "./queued-variant";
 import { OPENCODE_V2_PIN } from "../opencode-versions";
+import { opencodeDirectoryHeader, sameWorkspacePath } from "./workspace-path";
 import { queueMissVerdict } from "./queue-miss-error";
+import { buildOpenCodeV2UsageSnapshot } from "./usage";
 import { rmSync } from "fs";
 import { join } from "path";
 import {
@@ -74,11 +76,17 @@ import {
   pauseForCapacityRetry,
 } from "../capacity-retry";
 import { readLinuxProcessGroupIdentity } from "./process-group";
+import {
+  ANET_MANAGED_NODE_DIR_ENV,
+  registerManagedChild,
+  unregisterManagedChild,
+} from "../managed-child-registry";
 import { relaunchPreviousAttach, stopRecordedAttach } from "./attach-tui";
 import { resolve } from "path";
 import { installV2RegistryPlugin, waitForOpenCodeV2Commhub } from "./v2-readiness";
 import { removeOpenCodeV2CatalogEndpoint, writeOpenCodeV2CatalogEndpoint } from "../opencode-v2-catalog-endpoint";
 import { createSessionBackgroundControl } from "./session-background";
+import { createOpenCodeLiveStreamTracker, startOpenCodeSseTap } from "./live-stream";
 
 const USERNAME = "opencode";
 const HISTORY_PAGE_LIMIT = 200;
@@ -262,6 +270,8 @@ export function watchLateReply(deps: LateReplyWatcherDeps): Promise<void> {
 export interface OpenCodeV2Entry {
   id?: string;
   type?: string;
+  parentID?: string;
+  parentId?: string;
   text?: string;
   content?: Array<{ type?: string; text?: string }>;
   finish?: string;
@@ -363,9 +373,52 @@ export function openCodeV2Outcome(
     );
   }
   if (verdict.closedBy === "idle" && verdict.idleOutcome && verdict.idleOutcome !== "succeeded") {
-    throw new Error(`OpenCode v2 turn ended with outcome=${verdict.idleOutcome} and no provider error`);
+    // OpenCode gave no reason. In practice (2026-11-24, a node moved from a
+    // borrowed shared server to its own) this is a node whose own OpenCode
+    // home has no login for the model's provider: the turn fails in ~2 s with
+    // no provider error at all. Say that, and how to fix it, instead of only
+    // echoing the outcome code.
+    throw new Error(
+      `OpenCode v2 turn ended with outcome=${verdict.idleOutcome} without saying why. `
+      + "Most often this node has no working login for its model provider. "
+      + "Fix: run `opencode auth login` in this node's home, or add the provider key in the Dashboard's node secrets, then restart the node.",
+    );
   }
   return { replyText: openCodeV2ReplyText(verdict.assistants) };
+}
+
+/** Local stdio bridge that lets the agent send files to the user
+ *  (`upload-file-mcp-stdio`). Grok / Antigravity get it through ACP; owned
+ *  OpenCode V2 nodes get it here. The Hub token stays out of the config text:
+ *  OpenCode substitutes `{env:…}` from the child environment. */
+export interface OpenCodeV2UploadMcp {
+  command: string;
+  args?: string[];
+  hubUrl: string;
+  alias?: string;
+  nodeDir?: string;
+  nodeId?: string;
+  projectDir?: string;
+}
+
+export function openCodeV2UploadMcpServer(upload: OpenCodeV2UploadMcp) {
+  const hub = new URL(upload.hubUrl);
+  if (!["http:", "https:"].includes(hub.protocol) || hub.username || hub.password) {
+    throw new Error("OpenCode upload MCP Hub URL must be credential-free HTTP(S)");
+  }
+  if (!upload.command) throw new Error("OpenCode upload MCP command is required");
+  const environment: Record<string, string> = {
+    COMMHUB_URL: upload.hubUrl.replace(/\/+$/, ""),
+    COMMHUB_TOKEN: `{env:${OPENCODE_COMMHUB_TOKEN_ENV}}`,
+  };
+  if (upload.alias) {
+    environment.COMMHUB_ALIAS = upload.alias;
+    environment.ANET_UPLOAD_ALIAS = upload.alias;
+  }
+  if (upload.nodeDir) environment.ANET_NODE_DIR = upload.nodeDir;
+  if (upload.nodeId) environment.ANET_NODE_ID = upload.nodeId;
+  if (upload.projectDir) environment.ANET_PROJECT_DIR = upload.projectDir;
+  return { type: "local" as const, command: [upload.command, ...(upload.args ?? [])], environment };
 }
 
 /** Wire the CommHub MCP server into the V2 inline config, in V2's native
@@ -374,13 +427,14 @@ export function openCodeV2Outcome(
  *  with the unsafe-tools opt-in, whose inline policy already allows `*`. */
 export function wireOpenCodeV2CommhubMcp(
   childEnv: NodeJS.ProcessEnv,
-  opts: { url: string; token: string; alias?: string },
+  opts: { url: string; token: string; alias?: string; upload?: OpenCodeV2UploadMcp },
 ): OpenCodeCommhubInstructionsHandle {
   const endpoint = new URL(opts.url);
   if (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
     throw new Error("OpenCode CommHub MCP URL must be credential-free HTTP(S)");
   }
   if (!opts.token) throw new Error("OpenCode CommHub MCP token is required");
+  const uploadServer = opts.upload ? openCodeV2UploadMcpServer(opts.upload) : undefined;
   const instructionPath = join(childEnv.PWD ?? "", "ANET-COMMHUB.md");
   if (!childEnv.PWD || !resolve(instructionPath).startsWith(`${resolve(childEnv.PWD)}/`)) {
     throw new Error("OpenCode CommHub instruction path escaped the launch workspace");
@@ -388,7 +442,9 @@ export function wireOpenCodeV2CommhubMcp(
   const config = JSON.parse(childEnv.OPENCODE_CONFIG_CONTENT ?? "{}");
   if (config.plugins !== undefined && !Array.isArray(config.plugins)) throw new Error("OpenCode v2 plugins must be an array");
   const pluginDirectory = installV2RegistryPlugin(childEnv.XDG_DATA_HOME);
-  const instructions = writeOpenCodeCommhubInstructions(instructionPath, opts.alias);
+  const instructions = writeOpenCodeCommhubInstructions(instructionPath, opts.alias, {
+    hasUpload: Boolean(uploadServer),
+  });
   config.mcp = {
     ...(config.mcp ?? {}),
     servers: {
@@ -399,6 +455,7 @@ export function wireOpenCodeV2CommhubMcp(
         oauth: false,
         headers: { Authorization: `Bearer {env:${OPENCODE_COMMHUB_TOKEN_ENV}}` },
       },
+      ...(uploadServer ? { commhub_upload: uploadServer } : {}),
     },
   };
   config.instructions = [...(config.instructions ?? []), instructionPath];
@@ -448,6 +505,50 @@ export function openCodeV2SessionModelRef(body: unknown): string | undefined {
   return ref.length <= 200 ? ref : undefined;
 }
 
+interface V2HistoryReadResult {
+  /** Entries strictly after `messageId` (oldest first), or null when `messageId` is not in history yet. */
+  after: OpenCodeV2Entry[] | null;
+  /**
+   * Real chronological history slice observed from `GET /api/session/:id/message`
+   * (oldest first). Contains real pre-anchor entries + the real `messageId`
+   * entry + `after` when found, or the observed pre-anchor entries while still
+   * queued in `/inbox` so the live-stream tracker can poison human TUI IDs.
+   */
+  historySlice: OpenCodeV2Entry[];
+}
+
+async function readEntriesWithHistorySlice(
+  url: string,
+  password: string,
+  sessionId: string,
+  messageId: string,
+): Promise<V2HistoryReadResult> {
+  const newerFirst: OpenCodeV2Entry[] = [];
+  let path = `/api/session/${sessionId}/message?order=desc&limit=${HISTORY_PAGE_LIMIT}`;
+  for (let page = 0; page < HISTORY_MAX_PAGES; page++) {
+    const body = await fetchOpenCodeJson(url, password, path, {}, historyReadTimeoutMs());
+    const data: OpenCodeV2Entry[] = Array.isArray(body?.data) ? body.data : [];
+    for (let i = 0; i < data.length; i++) {
+      const entry = data[i]!;
+      if (entry?.id === messageId) {
+        const after = [...newerFirst].reverse();
+        const olderOnPage = data.slice(i + 1).reverse();
+        return {
+          after,
+          historySlice: [...olderOnPage, entry, ...after],
+        };
+      }
+      newerFirst.push(entry);
+    }
+    const next = body?.cursor?.next;
+    if (typeof next !== "string" || !next || data.length === 0) {
+      return { after: null, historySlice: newerFirst.reverse() };
+    }
+    path = `/api/session/${sessionId}/message?limit=${HISTORY_PAGE_LIMIT}&cursor=${encodeURIComponent(next)}`;
+  }
+  return { after: null, historySlice: newerFirst.reverse() };
+}
+
 /** Entries after `messageId` (oldest first), or null when `messageId` is not
  *  in the session history (yet). */
 async function readEntriesAfter(
@@ -456,20 +557,7 @@ async function readEntriesAfter(
   sessionId: string,
   messageId: string,
 ): Promise<OpenCodeV2Entry[] | null> {
-  const newerFirst: OpenCodeV2Entry[] = [];
-  let path = `/api/session/${sessionId}/message?order=desc&limit=${HISTORY_PAGE_LIMIT}`;
-  for (let page = 0; page < HISTORY_MAX_PAGES; page++) {
-    const body = await fetchOpenCodeJson(url, password, path, {}, historyReadTimeoutMs());
-    const data: OpenCodeV2Entry[] = Array.isArray(body?.data) ? body.data : [];
-    for (const entry of data) {
-      if (entry?.id === messageId) return newerFirst.reverse();
-      newerFirst.push(entry);
-    }
-    const next = body?.cursor?.next;
-    if (typeof next !== "string" || !next || data.length === 0) return null;
-    path = `/api/session/${sessionId}/message?limit=${HISTORY_PAGE_LIMIT}&cursor=${encodeURIComponent(next)}`;
-  }
-  return null;
+  return (await readEntriesWithHistorySlice(url, password, sessionId, messageId)).after;
 }
 
 async function inboxHas(url: string, password: string, sessionId: string, messageId: string): Promise<boolean> {
@@ -497,6 +585,10 @@ export async function openVettedOpenCodeV2Copresence(
     ...opts.env,
     OPENCODE_SERVER_USERNAME: USERNAME,
     OPENCODE_SERVER_PASSWORD: password,
+    ...(!shared ? {
+      ...(opts.workDir ? { [ANET_MANAGED_NODE_DIR_ENV]: opts.workDir } : {}),
+      ...(opts.managedChildEnv ?? {}),
+    } : {}),
   };
   const child = shared ? undefined : spawn(opts.binary, backend.serveArgs({ hostname: "127.0.0.1", port: port! }), {
     cwd: opts.cwd,
@@ -515,6 +607,20 @@ export async function openVettedOpenCodeV2Copresence(
     try { child.kill("SIGKILL"); } catch {}
     throw new Error("OpenCode v2 serve failed the detached process-group identity handshake");
   }
+  const managedServeRecord = child?.pid && !shared
+    ? registerManagedChild(opts.workDir, {
+        kind: "opencode-serve",
+        pid: child.pid,
+        detached: process.platform === "linux",
+        identity,
+        warn,
+      })
+    : null;
+  const clearManagedServe = () => {
+    if (managedServeRecord) {
+      unregisterManagedChild(opts.workDir, managedServeRecord.pid, managedServeRecord.startTicks, warn);
+    }
+  };
 
   let closed = false;
   // #3166 —— 从粘滞布尔改成时间戳（理由见 openCodeV2SessionAlive）
@@ -560,10 +666,10 @@ export async function openVettedOpenCodeV2Copresence(
       const deadline = Date.now() + (opts.startupTimeoutMs ?? 20_000);
       for (;;) {
         const sources = await fetchOpenCodeJson(url, password, "/api/config", {
-          headers: { "x-opencode-directory": resolve(opts.cwd) },
+          headers: { "x-opencode-directory": opencodeDirectoryHeader(resolve(opts.cwd)) },
         }).catch(() => undefined);
         const project = Array.isArray(sources) ? sources.find((source) =>
-          source?.type === "document" && source.path === join(resolve(opts.cwd), "opencode.json")) : undefined;
+          source?.type === "document" && sameWorkspacePath(source.path, join(resolve(opts.cwd), "opencode.json"))) : undefined;
         if (project?.info?.mcp?.servers?.commhub?.url === opts.sharedMcpUrl) break;
         if (Date.now() >= deadline) throw new Error("OpenCode v2 shared server did not load this workspace's CommHub MCP");
         await new Promise((r) => setTimeout(r, 500));
@@ -628,10 +734,19 @@ export async function openVettedOpenCodeV2Copresence(
     clearLaunchHealth = shared
       ? publishSharedLaunchHealth(opts.workDir, sessionId, serverPid)
       : publishLaunchHealth(opts.workDir, sessionId, child!.pid!);
-    writeAttachScript(backend, attachScriptPath, opts.binary, opts.env, url, password, sessionId, opts.cwd, opts.workDir,
-      opts.sharedServer?.passwordFile);
-    attachScriptWritten = true;
-    try {
+    // Windows: the attach script is a bash script and the catalog record holds a copy of the server
+    // password protected only by a mode bit. Neither exists there: the bridge does not need them to
+    // serve tasks, and a person joins the session with the command logged below.
+    const windows = process.platform === "win32";
+    if (!windows) {
+      writeAttachScript(backend, attachScriptPath, opts.binary, opts.env, url, password, sessionId, opts.cwd, opts.workDir,
+        opts.sharedServer?.passwordFile, {
+          excludedEnvNames: opts.attachExcludedEnvNames,
+          outerEnv: opts.attachOuterEnv,
+        });
+      attachScriptWritten = true;
+    }
+    if (!windows) try {
       writeOpenCodeV2CatalogEndpoint(opts.workDir, {
         url,
         authorization: `Basic ${Buffer.from(`${USERNAME}:${password}`).toString("base64")}`,
@@ -641,13 +756,17 @@ export async function openVettedOpenCodeV2Copresence(
     } catch {
       warn("[opencode-copresence] v2 catalog endpoint was not recorded");
     }
-    log(`[opencode-copresence] v2 ${shared ? "shared" : "private"} ready version=${version} session=${sessionId.slice(0, 12)} attach=${attachScriptPath}`);
+    log(`[opencode-copresence] v2 ${shared ? "shared" : "private"} ready version=${version} session=${sessionId.slice(0, 12)} attach=${
+      windows ? `opencode ${backend.attachArgs({ url, sessionId, cwd: opts.cwd }).join(" ")}` : attachScriptPath}`);
     relaunchPreviousAttach(opts.workDir, attachScriptPath, { log, warn, respawn: opts.tmuxRespawn, tmux: opts.tmuxRunner });
 
     const directory = resolve(opts.cwd);
-    const scopedRequest = (path: string, init: RequestInit = {}) => fetchOpenCodeJson(url, password, path, {
-      ...init, redirect: "error", headers: { "x-opencode-directory": directory },
-    }, 5_000);
+    const USAGE_SNAPSHOT_BUDGET_MS = 2_000;
+    const MODEL_CATALOG_CACHE_TTL_MS = 5 * 60_000;
+    let usageModelCatalogCache: { body: unknown; fetchedAt: number } | null = null;
+    const scopedRequest = (path: string, init: RequestInit = {}, timeoutMs = 5_000) => fetchOpenCodeJson(url, password, path, {
+      ...init, redirect: "error", headers: { "x-opencode-directory": opencodeDirectoryHeader(directory) },
+    }, timeoutMs);
     // Neither the profile nor a cached capability is process attestation. Check
     // the independent local policy + exact native/OS instance around each access.
     const variantRequest = async (path: string, init: RequestInit = {}) => {
@@ -675,7 +794,7 @@ export async function openVettedOpenCodeV2Copresence(
       // guessed first catalog row or a startup reconciliation/model mutation.
       if (!sharedTestBuild || body.data.model !== undefined) return undefined;
       const fallback = await scopedRequest("/api/model/default");
-      if (fallback?.location?.directory !== directory) return undefined;
+      if (!sameWorkspacePath(fallback?.location?.directory, directory)) return undefined;
       const selected = readV2ModelSelection({ data: { model: fallback.data } });
       return selected ? { ...selected, variant: selected.variant ?? "default" } : undefined;
     };
@@ -735,7 +854,7 @@ export async function openVettedOpenCodeV2Copresence(
           return { status: "rejected", reason: "scope" };
         }
         const result = await forkV2Session({ sourceSessionId, expectedDirectory: resolve(opts.cwd), request: (path, init = {}) =>
-          fetchOpenCodeJson(url, password, path, { ...init, redirect: "error", headers: { "x-opencode-directory": resolve(opts.cwd) } }, 5_000) });
+          fetchOpenCodeJson(url, password, path, { ...init, redirect: "error", headers: { "x-opencode-directory": opencodeDirectoryHeader(resolve(opts.cwd)) } }, 5_000) });
         return session.isRunning ? result : { status: "unknown", reason: "verification_failed" };
       } } : {}),
       attachScriptPath,
@@ -836,15 +955,41 @@ export async function openVettedOpenCodeV2Copresence(
           agentSwitching = false;
         }
       },
-      // #3952 —— 会话用量（**累计值**）。调用方负责转成增量：同一份数据每轮都读，
-      // 直接把绝对值报上去会把历史总量重复几十次。
-      // 字段形状：{ input, output, reasoning, cache: { read, write } }（opencode v2 实测）。
+      // #3952 / #6047 —— 会话累计用量、费用与当前上下文窗口快照（严格 2s 总限时，旁路失败静默降级）。
+      // 调用方负责将累计 tokens/cost 转成增量后再上报，避免历史总量重复记账。
       async usageSnapshot() {
         if (!session.isRunning) return undefined;
-        const body = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}`, {}, 2_000);
-        const data = (body as any)?.data ?? body;
-        const tokens = (data as any)?.tokens;
-        return tokens && typeof tokens === "object" ? tokens : undefined;
+        const deadline = Date.now() + USAGE_SNAPSHOT_BUDGET_MS;
+        const remaining = () => Math.max(0, deadline - Date.now());
+        try {
+          const sessionBody = await scopedRequest(`/api/session/${sessionId}`, {}, remaining());
+          if (!session.isRunning) return undefined;
+          const budgetLeft = remaining();
+          let messagesDescBody: unknown;
+          let modelCatalogBody: unknown = usageModelCatalogCache && (Date.now() - usageModelCatalogCache.fetchedAt < MODEL_CATALOG_CACHE_TTL_MS)
+            ? usageModelCatalogCache.body
+            : undefined;
+          if (budgetLeft > 50) {
+            const needCatalog = modelCatalogBody === undefined;
+            const [msgRes, catRes] = await Promise.all([
+              scopedRequest(`/api/session/${sessionId}/message?order=desc&limit=20`, {}, budgetLeft).catch(() => undefined),
+              needCatalog ? scopedRequest("/api/model", {}, budgetLeft).catch(() => undefined) : Promise.resolve(modelCatalogBody),
+            ]);
+            messagesDescBody = msgRes;
+            if (needCatalog && catRes !== undefined) {
+              usageModelCatalogCache = { body: catRes, fetchedAt: Date.now() };
+              modelCatalogBody = catRes;
+            }
+          }
+          return buildOpenCodeV2UsageSnapshot({
+            sessionBody,
+            messagesDescBody,
+            modelCatalogBody,
+            nowIso: new Date().toISOString(),
+          });
+        } catch {
+          return undefined;
+        }
       },
       /** Thinking-level write for stock (non-test) builds.
        *
@@ -958,9 +1103,31 @@ export async function openVettedOpenCodeV2Copresence(
           let capacityRetries = 0;
           const visibleSender = normalizeNoticeSender(sender);
           const visiblePrompt = visibleSender ? `[来自 ${visibleSender}] ${prompt}` : prompt;
+          const liveTracker = evidence?.onLiveEvent
+            ? createOpenCodeLiveStreamTracker({ sessionId, onEvent: evidence.onLiveEvent })
+            : null;
           // "queue", never the default "steer": a human turn in progress
           // finishes first and our prompt starts its own segment.
           capacityAttempts: for (;;) {
+          const sseAbort = liveTracker ? new AbortController() : null;
+          let preSubmitEvents: unknown[] | null = liveTracker ? [] : null;
+          if (liveTracker && sseAbort) {
+            void startOpenCodeSseTap({
+              url,
+              password,
+              directory,
+              paths: ["/api/event", "/event"],
+              onEvent: (raw) => {
+                if (preSubmitEvents) {
+                  if (preSubmitEvents.length < 64) preSubmitEvents.push(raw);
+                } else {
+                  liveTracker.ingestSseEvent(raw);
+                }
+              },
+              signal: sseAbort.signal,
+            });
+          }
+          try {
           const accepted = await fetchOpenCodeJson(url, password, `/api/session/${sessionId}/prompt`, {
             method: "POST",
             body: JSON.stringify({ text: visiblePrompt, delivery: "queue" }),
@@ -968,6 +1135,12 @@ export async function openVettedOpenCodeV2Copresence(
           const messageId = accepted?.data?.id;
           if (typeof messageId !== "string" || !/^msg_[A-Za-z0-9]+$/.test(messageId)) {
             throw new Error("OpenCode v2 prompt returned no message id");
+          }
+          if (liveTracker) {
+            liveTracker.beginTurn(messageId);
+            const buffered = preSubmitEvents ?? [];
+            preSubmitEvents = null;
+            for (const raw of buffered) liveTracker.ingestSseEvent(raw);
           }
           evidence?.onSubmitted?.();
           let delivered = false;
@@ -981,8 +1154,11 @@ export async function openVettedOpenCodeV2Copresence(
           while (Date.now() < deadline) {
             if (!session.isRunning) throw new Error("OpenCode v2 serve exited while the network turn was pending");
             let after: OpenCodeV2Entry[] | null = null;
+            let historySlice: OpenCodeV2Entry[] | null = null;
             try {
-              after = await readEntriesAfter(url, password, sessionId, messageId);
+              const read = await readEntriesWithHistorySlice(url, password, sessionId, messageId);
+              after = read.after;
+              historySlice = read.historySlice;
               readFailures = 0;
             } catch (error: any) {
               readFailures += 1;
@@ -990,6 +1166,13 @@ export async function openVettedOpenCodeV2Copresence(
               if (readFailures === 1 || readFailures % 10 === 0) {
                 warn(`[opencode-copresence] v2 history read failed (will retry, #${readFailures}): ${error?.message ?? error}`);
               }
+            }
+            if (historySlice) {
+              // Feed the real chronological history slice (never synthesize a
+              // fake user anchor): while still queued this poisons observed
+              // human TUI message IDs without activating our turn; once our
+              // real user entry lands it activates at the real anchor.
+              liveTracker?.ingestV2EntriesAfter(historySlice);
             }
             if (after) {
               misses = 0;
@@ -1100,6 +1283,11 @@ export async function openVettedOpenCodeV2Copresence(
             });
           }
           throw new OpenCodeCopresenceTimeoutError("reply", budgetMs);
+          } finally {
+            preSubmitEvents = null;
+            sseAbort?.abort();
+            liveTracker?.reset();
+          }
           }
         });
         inFlight += 1;
@@ -1151,11 +1339,13 @@ export async function openVettedOpenCodeV2Copresence(
         rmSync(attachScriptPath, { force: true });
         if (identity) await stopProcessGroup(child as any, identity);
         else if (child) try { child.kill("SIGKILL"); } catch {}
+        clearManagedServe();
       },
     };
     child?.once("exit", (code, signal) => {
       clearLaunchHealth();
       clearCatalogEndpoint();
+      clearManagedServe();
       if (!closed) warn(`[opencode-copresence] v2 serve exited code=${code} signal=${signal}; next task must reopen`);
     });
     return session;
@@ -1165,6 +1355,7 @@ export async function openVettedOpenCodeV2Copresence(
     if (attachScriptWritten) rmSync(attachScriptPath, { force: true });
     if (identity) await stopProcessGroup(child as any, identity).catch(() => {});
     else if (child) try { child.kill("SIGKILL"); } catch {}
+    clearManagedServe();
     throw Object.assign(error instanceof Error ? error : new Error(String(error)), {
       startupOutput: startupOutput.slice(-1_000),
     });

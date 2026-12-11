@@ -168,8 +168,10 @@ describe("what each caller sees", () => {
     const nodeAll = new Set((await listTools(T.node_normal, true)).names);
     const user = new Set((await listTools(T.owner)).names);
     for (const [name, a] of Object.entries(TOOL_AUDIENCE)) {
-      expect([name, node.has(name)]).toEqual([name, a === "both" || a === "node"]);
-      expect([name, nodeAll.has(name)]).toEqual([name, a !== "user"]);
+      // broadcast：节点默认不列（broadcast_not_granted），主人放开后才列。
+      const nodeDefaultHidden = name === "broadcast";
+      expect([name, node.has(name)]).toEqual([name, !nodeDefaultHidden && (a === "both" || a === "node")]);
+      expect([name, nodeAll.has(name)]).toEqual([name, !nodeDefaultHidden && a !== "user"]);
       expect([name, user.has(name)]).toEqual([name, a === "both" || a === "user"]);
     }
     // ?tools=all is the same switch for clients that cannot set headers
@@ -251,7 +253,20 @@ describe("bytes per role (#476 ceilings stay meaningful per role)", () => {
   // 2026-11-20 — agy 登录（start_agy_login / submit_agy_login_code）是真人功能，只能是 user 工具，
   // 两个工具 + 必填校验把 all 从 86.4KB 推到 88.0KB。node 不变（不走 node），user 仍在 60.5KB 内；
   // 只抬 all 的上限（#476 ratchet 的例外要写明原因）。
-  const CEILINGS = { node: 64_500, user: 60_500, all: 89_500 } as const;
+  // 2026-11-24 — request_secret（admin 需求：要密钥弹加密卡片，不让人把值贴进聊天）是 node 工具的
+  // **新功能**，描述已压到一句、参数只给 key 写说明，实测 node 64,888 B（+~440 B）。user 不变（不列给人）。
+  // 抬 node 上限到 65,300（余量 412 B）、all 到 90,300（实测 89,902，余量 398 B）；#476 ratchet 的例外写明原因。
+  // 2026-11-30 — #5867 fixes report_status config_snapshot silently stripping 4 secret-diagnostics fields
+  // (`launcher_secrets_delegated`, `external_secret_server`, `missing_secret_keys`, `respawn_secret_read_error`).
+  // Node-only schema addition (user unchanged 60,023 B); existing LLM-facing report_status descriptions
+  // stay untouched (claude-code calls report_status directly). Measured delta: +203 B
+  // (node 65,178 -> 65,381 B; all 90,223 -> 90,426 B). Budget only this measured addition (~170 B margin).
+  // 2026-12-11 — #6111 adds 3 bare optional parameters (`types`, `message_id`, `cursor`, no `.describe()`,
+  // length checks enforced in handler) to `get_inbox` (audience: both) to fix 100-item head-of-line blocking.
+  // Measured delta: +155 B (node 65,066 -> 65,221 B, ceiling unchanged 65,550 / 329 B margin;
+  // user 59,932 -> 60,087 B, ceiling unchanged 60,500 / 413 B margin; all 90,515 -> 90,670 B,
+  // main had only 85 B headroom left on `all` so only `all` bumps 90,600 -> 90,800 with 130 B margin).
+  const CEILINGS = { node: 65_550, user: 60_500, all: 90_800 } as const;
   const MARGIN_FLOOR = 100;
   test("node / user / all", async () => {
     const node = await listTools(T.node_normal);

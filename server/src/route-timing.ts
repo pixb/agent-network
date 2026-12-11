@@ -5,7 +5,7 @@
 // 2026-10-01 —— 原来是 4096 条样本的环:生产上 212 s 就写满,?minutes=10 实际只覆盖三分半钟。
 // 改成按分钟分桶的累计器:每个桶里每个路由一行(次数 / 总耗时 / 最大值 / 字节 / 5xx / 耗时直方图),
 // 保留 ROUTE_BUCKET_RETENTION 个桶(24 小时),窗口多长就真覆盖多长。p95 从直方图取(桶上沿,不超过 max)。
-import { noteRequestServed } from "./event-loop-lag.js";
+import { noteRequestServed, type TickRouteCost } from "./event-loop-lag.js";
 
 export const ROUTE_BUCKET_MS = 60_000;
 export const ROUTE_BUCKET_RETENTION = 1440;
@@ -30,12 +30,30 @@ const buckets: Bucket[] = [];
 
 /** 路由的形状:id / 别名 / 文件名这类段换成 :id,几个会改变载荷形状的参数保留(light / view / scope / changes)。 */
 const SHAPE_PARAMS = ["changes", "light", "scope", "view"];
+/**
+ * 2026-11-23 —— `limit` 与 `skip_stats` 也进形状，但 **limit 分档** 不取原值：
+ * `/api/tasks` 的 200–650ms 到底是「App 30 条轮询」还是「Dashboard 200 条拉取」，
+ * 靠 `GET /api/tasks` 这个键分辨不出来；而 limit 的取值是连续的，原值会让键无界增长。
+ * 档位：<=50 / <=150 / >150（线上就是 20/30/50/200 这几个）。
+ */
+const LIMIT_BUCKETS: Array<[number, string]> = [[50, "le50"], [150, "le150"], [Infinity, "gt150"]];
+export function limitBucket(raw: string | null): string | null {
+  if (raw === null || raw.trim() === "") return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return "invalid";
+  for (const [max, name] of LIMIT_BUCKETS) if (n <= max) return name;
+  return "gt150";
+}
 export function routeKey(method: string, url: URL): string {
   const segments = url.pathname.split("/").map((seg, i) => {
     if (i < 2 || !seg) return seg;
     return /[0-9%]/.test(seg) || /[^\x20-\x7e]/.test(seg) || seg.length > 24 ? ":id" : seg;
   });
-  const shape = SHAPE_PARAMS.filter(k => url.searchParams.has(k)).map(k => `${k}=${url.searchParams.get(k)}`).join("&");
+  const parts = SHAPE_PARAMS.filter(k => url.searchParams.has(k)).map(k => `${k}=${url.searchParams.get(k)}`);
+  const bucket = limitBucket(url.searchParams.get("limit"));
+  if (bucket) parts.push(`limit=${bucket}`);
+  if (url.searchParams.get("skip_stats") === "1") parts.push("skip_stats=1");
+  const shape = parts.join("&");
   return `${method} ${segments.join("/")}${shape ? `?${shape}` : ""}`;
 }
 
@@ -143,10 +161,76 @@ export function recordRouteTiming<T extends Response | undefined>(req: Request, 
   const route = label ? `${routeKey(req.method, url)} ${label}` : routeKey(req.method, url);
   const length = Number(res.headers.get("content-length"));
   const bytes = Number.isFinite(length) && res.headers.has("content-length") ? length : 0;
-  addSample(route, performance.now() - started, res.status, bytes, now, callerClass(req));
+  const ms = performance.now() - started;
+  addSample(route, ms, res.status, bytes, now, callerClass(req));
+  addTickCost(route, ms);
   // #2614 —— 让停顿监测能区分「循环被阻塞」与「timer 被饿住」：见 event-loop-lag.ts 顶部说明。
   noteRequestServed();
   return res;
+}
+
+// ── 停顿归因（event-loop-lag 的 stall 日志 / /health recent_stalls.top_routes）──
+//
+// 分钟桶回答的是「最近 N 分钟谁最贵」，但 stall 日志要回答的是「**这一次**停顿的窗口里谁在跑」。
+// 所以另开一个只在内存里的 tick 窗口：每个请求完成时累加一次（次数 / 总耗时 / 单次最大），
+// 由 event-loop-lag 每个 tick 抽干一次（见 startEventLoopLagMonitor({ tickRoutes })）。
+// 抽干是清空，不排序不取前 N —— 那些只在真停顿的时候做，正常 tick 里零额外排序开销。
+// 键同样是路由形状（MCP 带工具名），最多 TICK_MAX_KEYS 个，超了折进 `(other)`，不让怪路径撑内存。
+const TICK_MAX_KEYS = 256;
+let tickCosts = new Map<string, { count: number; totalMs: number; maxMs: number }>();
+
+function addTickCost(route: string, ms: number): void {
+  let a = tickCosts.get(route);
+  if (!a) {
+    if (tickCosts.size >= TICK_MAX_KEYS) route = ROUTE_OVERFLOW_KEY;
+    a = tickCosts.get(route);
+    if (!a) tickCosts.set(route, a = { count: 0, totalMs: 0, maxMs: 0 });
+  }
+  a.count++;
+  a.totalMs += ms;
+  if (ms > a.maxMs) a.maxMs = ms;
+}
+
+/** 取走本 tick 窗口的按路由耗时累计并清空窗口（event-loop-lag 每个 tick 调一次）。 */
+export function takeTickRouteCosts(): TickRouteCost[] {
+  if (!tickCosts.size) return [];
+  const out: TickRouteCost[] = [];
+  for (const [route, a] of tickCosts) out.push({ route, count: a.count, total_ms: a.totalMs, max_ms: a.maxMs });
+  tickCosts = new Map();
+  return out;
+}
+
+/**
+ * #5614 —— 后台定时任务也进同一个计时账本。
+ *
+ * 2026-11-26 线上两次约 2.1 秒的停顿里，被记录的请求合计只有约 0.5 秒：
+ * 剩下的时间花在请求之外（定时巡检 / 清理 / 排程），而这些以前完全没计时，
+ * 停顿的 top_routes 里永远看不到它们。现在用 `timedJob("delivered-stale-patrol", fn)`
+ * 包一层：每次执行按 `JOB <name>` 记进分钟桶（/api/stats/routes 可查）和 tick 窗口
+ * （停顿归因 top_routes 可见），抛错记成 5xx 并原样抛出，行为不变。
+ * 异步任务只量**同步段**（到第一个 await 为止）—— 阻塞事件循环的正是这一段。
+ */
+export function timedJob<A extends unknown[], R>(name: string, fn: (...args: A) => R): (...args: A) => R {
+  const route = `JOB ${name}`;
+  return (...args: A): R => {
+    const started = performance.now();
+    let status = 200;
+    try {
+      return fn(...args);
+    } catch (e) {
+      status = 500;
+      throw e;
+    } finally {
+      const ms = performance.now() - started;
+      addSample(route, ms, status, 0, Date.now(), "hub job");
+      addTickCost(route, ms);
+    }
+  };
+}
+
+/** 只给测试用：清空 tick 归因窗口。 */
+export function resetTickRouteCostsForTests(): void {
+  tickCosts = new Map();
 }
 
 function addSample(route: string, ms: number, status: number, bytes: number, now: number, caller: string): void {
@@ -259,4 +343,5 @@ function callerStats(callers: Map<string, CallerAgg> | undefined): CallerStat[] 
 /** Test-only. */
 export function __resetRouteTimingForTest(): void {
   buckets.length = 0;
+  tickCosts = new Map();
 }

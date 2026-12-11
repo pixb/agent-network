@@ -29,12 +29,24 @@ import { describeMissingOrdinalFailure, PAGINATED_ROLLOUT_MIN_CODEX, probeCodexV
 import { resolveTimeoutEnvMs } from "./timeout-env";
 import { verifyProcessTreeCodexHome, type ProcReader } from "../../codex-home-enforce";
 import {
+  ANET_MANAGED_BOOT_ID_ENV,
+  ANET_MANAGED_NODE_DIR_ENV,
+  registerManagedChild,
+  unregisterManagedChild,
+} from "../managed-child-registry";
+import { getProcessBootId } from "../vault-grants";
+import {
   CAPACITY_RETRY_EXHAUSTED_TEXT,
   CAPACITY_RETRY_LIMIT,
   CAPACITY_RETRY_SIDE_EFFECT_TEXT,
   capacityRetryDecision,
   pauseForCapacityRetry,
 } from "../capacity-retry";
+import {
+  CODEX_APPSERVER_STREAM_METHODS,
+  createCodexAppServerLiveStreamTracker,
+  type CodexAppServerLiveEvent,
+} from "./live-stream";
 
 export interface CodexAppServerRuntimeSession {
   client: CodexAppServerClient;
@@ -187,6 +199,10 @@ export async function openCodexAppServerRuntime(opts: {
    * launcher that spawned that server checks it).
    */
   codexHome?: string;
+  /** Node state directory for persisting owned child PID identity (SIGKILL orphan reclamation). */
+  nodeDir?: string;
+  /** Explicit `ANET_MANAGED_*` markers injected ONLY into owned `codex app-server` spawns. */
+  managedChildEnv?: Record<string, string>;
   /** Test seam for the /proc check. */
   procReader?: ProcReader;
   procPlatform?: string;
@@ -198,6 +214,8 @@ export async function openCodexAppServerRuntime(opts: {
   startGate?: StartGateDeps;
   onThread?: (threadId: string, created: boolean) => void | Promise<void>;
   onExit?: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
+  /** #5905 — Invoked synchronously right after spawning an owned `codex app-server` child so shutdown can terminate it even during waitWs/bootstrap. */
+  onOwnedProcSpawned?: (proc: ChildProcess) => void;
   /** #1930 — see CodexAppServerBridgeOptions.shouldStartQueued. */
   shouldStartQueued?: (task: { taskId: string; text: string; from?: string }) => Promise<boolean>;
   ownedFollowUpAdapter?: import("./owned-followup-controller").OwnedFollowUpAdapter;
@@ -263,10 +281,29 @@ export async function openCodexAppServerRuntime(opts: {
           ? { ...process.env, [COMMHUB_MCP_TOKEN_ENV]: opts.commhubToken }
           : { ...process.env };
         if (opts.codexHome) childEnv.CODEX_HOME = opts.codexHome;
+        if (opts.managedChildEnv) Object.assign(childEnv, opts.managedChildEnv);
+        if (opts.nodeDir) {
+          if (!childEnv[ANET_MANAGED_NODE_DIR_ENV]) childEnv[ANET_MANAGED_NODE_DIR_ENV] = opts.nodeDir;
+          if (!childEnv[ANET_MANAGED_BOOT_ID_ENV]) childEnv[ANET_MANAGED_BOOT_ID_ENV] = getProcessBootId();
+        }
         log(`[codex-app-server] spawning ${binary} ${spawnArgs.join(" ")}${wireCommhub ? " (+commhub MCP)" : ""}`);
         proc = spawn(binary, spawnArgs, {
           stdio: ["ignore", "pipe", "pipe"],
           env: childEnv,
+        });
+        try { opts.onOwnedProcSpawned?.(proc); } catch { /* noop */ }
+        const managedCodexRecord = opts.nodeDir && proc.pid
+          ? registerManagedChild(opts.nodeDir, {
+              kind: "codex-app-server",
+              pid: proc.pid,
+              detached: false,
+              warn,
+            })
+          : null;
+        proc.once("exit", () => {
+          if (opts.nodeDir && managedCodexRecord) {
+            unregisterManagedChild(opts.nodeDir, managedCodexRecord.pid, managedCodexRecord.startTicks, warn);
+          }
         });
         proc.stderr?.on("data", (d) =>
           log(`[codex-app-server stderr] ${String(d).trim().slice(0, 300)}`),
@@ -378,6 +415,8 @@ export interface CodexAppServerThinkResult {
   replyText: string;
   failed: boolean;
   queued: boolean;
+  interrupted?: boolean;
+  partialReplyText?: string;
   /**
    * #1930 — the queued row was dropped before its turn because the Hub no
    * longer lists it as pending (the model acked it meanwhile). Nothing ran,
@@ -400,7 +439,9 @@ export function codexAppServerReplyOrThrow(outcome: CodexAppServerThinkResult): 
     throw new CodexTaskSkippedError("not pending on hub");
   }
   if (outcome.failed) {
-    throw new Error(outcome.replyText.replace(/^codex-app-server 错误:\s*/, ""));
+    const error = new Error(outcome.replyText.replace(/^codex-app-server 错误:\s*/, ""));
+    if (outcome.interrupted) Object.assign(error, { name: "AbortError", partialReplyText: outcome.partialReplyText });
+    throw error;
   }
   return outcome.replyText || "（无回复）";
 }
@@ -454,6 +495,8 @@ export function codexAppServerThink(
     steerIfExternalTurn?: boolean;
     /** Exact owned-turn progress; callers may relay a throttled Hub heartbeat. */
     onActivity?: (event: CodexAppServerTaskActivity) => void;
+    /** #6004 — real-time owned-turn thinking/text_delta/tool_start/tool_end stream for localStreamBus. */
+    onLiveEvent?: (event: CodexAppServerLiveEvent) => void;
     /** Exact body entered turn/start or turn/steer; FIFO admission is excluded. */
     onSubmitted?: (event: { taskId: string; turnId?: string; steered?: boolean }) => void;
     /** Exact task_started identity proof; queue admission alone is not enough. */
@@ -473,7 +516,7 @@ export function codexAppServerThink(
     ?? resolveCodexQueueTimeoutMs(process.env.ANET_QUEUE_TIMEOUT_MS, log, opts.interactiveDashboardTask === true);
   const queueTimeoutLabel = formatQueueTimeoutLabel(queueTimeoutMs);
   const reconciliationIntervalMs = opts.reconciliationIntervalMs ?? 5_000;
-  const { bridge } = session;
+  const { bridge, client } = session;
 
   return new Promise<CodexAppServerThinkResult>((resolve) => {
     let settled = false;
@@ -490,15 +533,54 @@ export function codexAppServerThink(
     let toolsRan = false;
     let acceptedFollowUpInput = false;
     const sideEffectTurns = new Set<string>();
+    const liveTracker = opts.onLiveEvent && typeof client?.on === "function"
+      ? createCodexAppServerLiveStreamTracker({
+          threadId: () => (typeof bridge.getThreadId === "function" ? bridge.getThreadId() : session.threadId) || "",
+          onEvent: opts.onLiveEvent,
+        })
+      : null;
+    if (liveTracker && opts.resumeOwnedFollowUp?.ownerTurnId) {
+      liveTracker.bindTurn(opts.resumeOwnedFollowUp.ownerTurnId);
+    }
+    const clientLiveHandlers: Array<readonly [string, (params: unknown) => void]> = [];
+    if (liveTracker) {
+      for (const method of CODEX_APPSERVER_STREAM_METHODS) {
+        const handler = (params: unknown) => {
+          try {
+            liveTracker.handleNotification(method, params);
+          } catch (error) {
+            log(`[codex-app-server] live stream callback failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        };
+        clientLiveHandlers.push([method, handler]);
+        client.on(method, handler);
+      }
+    }
+    const detachClientLiveHandlers = () => {
+      if (typeof client?.off === "function") {
+        for (const [method, handler] of clientLiveHandlers) {
+          client.off(method, handler);
+        }
+      }
+      clientLiveHandlers.length = 0;
+      liveTracker?.reset();
+    };
+    const onTurnRebound = (ev: { taskId?: string; toTurnId?: string }) => {
+      if (ev.taskId !== opts.taskId || typeof ev.toTurnId !== "string") return;
+      attemptTurnId = ev.toTurnId;
+      liveTracker?.bindTurn(ev.toTurnId);
+    };
     const finish = (r: CodexAppServerThinkResult) => {
       if (settled) return;
       settled = true;
+      detachClientLiveHandlers();
       bridge.detachOwnedFollowUp?.(opts.taskId);
       bridge.off("task_reply", onReply);
       bridge.off("task_skipped", onSkipped);
       bridge.off("task_error", onError);
       bridge.off("task_runtime_submitted", onSubmitted);
       bridge.off("task_started", onStarted);
+      bridge.off("task_turn_rebound", onTurnRebound);
       bridge.off("task_activity", onActivity);
       bridge.off("task_side_effect", onSideEffect);
       bridge.off("drain_deferred", onRequeued);
@@ -573,6 +655,7 @@ export function codexAppServerThink(
       if (capacityDecision.action === "retry") {
         capacityRetrying = true;
         capacityRetries += 1;
+        liveTracker?.reset();
         pauseDeadlinesForCapacityWait();
         log(`[codex-app-server] model at capacity; retry ${capacityDecision.attempt}/${CAPACITY_RETRY_LIMIT} in ${capacityDecision.waitMs}ms; same model, deadlines paused`);
         void pauseForCapacityRetry(capacityDecision, {
@@ -607,8 +690,12 @@ export function codexAppServerThink(
           : `codex-app-server 错误: ${raw}`;
       finish({ replyText, failed: true, queued });
     };
-    const onError = (ev: { taskId: string; error: string }) => {
+    const onError = (ev: { taskId: string; error: string; interrupted?: boolean; partialReplyText?: string }) => {
       if (ev.taskId !== opts.taskId) return;
+      if (ev.interrupted) {
+        finish({ replyText: `codex-app-server 错误: ${ev.error}`, failed: true, queued: false, interrupted: true, partialReplyText: ev.partialReplyText });
+        return;
+      }
       failCapacityOrFinish(ev.error);
     };
     const armResponseIdleTimer = () => {
@@ -666,6 +753,7 @@ export function codexAppServerThink(
         attemptTurnId = ev.turnId;
         toolsRan = sideEffectTurns.has(ev.turnId);
       }
+      liveTracker?.bindTurn(ev.turnId);
       log(`[codex-app-server] task_started ${ev.taskId} turn=${ev.turnId}${ev.steered ? " (steered)" : ""}`);
       if (!consumedReported) {
         consumedReported = true;
@@ -679,6 +767,7 @@ export function codexAppServerThink(
     };
     const onActivity = (ev: CodexAppServerTaskActivity) => {
       if (ev.taskId !== opts.taskId || !timer) return;
+      if (typeof ev.turnId === "string" && ev.turnId) liveTracker?.bindTurn(ev.turnId);
       // Hot path: streamed deltas may arrive many times per second. Updating
       // one timestamp avoids clear/set timer churn and per-token log floods;
       // the existing timer checks the timestamp at the current deadline and
@@ -721,6 +810,7 @@ export function codexAppServerThink(
     bridge.on("task_error", onError);
     bridge.on("task_runtime_submitted", onSubmitted);
     bridge.on("task_started", onStarted);
+    bridge.on("task_turn_rebound", onTurnRebound);
     bridge.on("task_activity", onActivity);
     bridge.on("task_side_effect", onSideEffect);
     bridge.on("drain_deferred", onRequeued);
@@ -763,6 +853,7 @@ export function codexAppServerThink(
         // Compatibility fallback for bridge implementations predating the
         // task_started event. The real bridge emits before this continuation;
         // armResponseIdleTimer is idempotent, so both paths cannot double-arm.
+        if (r.started && r.turnId) liveTracker?.bindTurn(r.turnId);
         if (r.started) armResponseIdleTimer();
         if (!r.started) log(`[codex-app-server] task ${opts.taskId} queued (a turn is in flight)`);
         else if (r.steered) log(`[codex-app-server] task ${opts.taskId} steered into human turn ${r.turnId}`);
